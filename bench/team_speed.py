@@ -12,7 +12,7 @@ import time
 from runner import config_for, native_mock, service
 
 
-def trial(args, parallel, width, repetition):
+def trial(args, parallel, width, repetition, slots=8):
     with TemporaryDirectory() as tmp, native_mock(args.mock) as (mock, stats):
         root = Path(tmp)
         loop = width == 2
@@ -30,7 +30,7 @@ def trial(args, parallel, width, repetition):
             profile = Path("team.example.json")
             config.write_text(json.dumps(dict(json.loads(config.read_text()), operations=["propose"])))
         headers = {"Authorization": "Bearer " + key.read_text(), "Content-Type": "application/json"}
-        with service(args.binary, config, key, 8, args.sync, "wal",
+        with service(args.binary, config, key, slots, args.sync, "wal",
                      ["--team-config", profile, "--team-concurrency", str(parallel)]) as port:
             local = threading.local()
 
@@ -58,7 +58,7 @@ def trial(args, parallel, width, repetition):
                 times = sorted(threads.map(job, range(args.samples)))
                 duration = time.perf_counter() - start
             assert stats()["calls"] == (args.samples + parallel) * calls
-            return {"sync": args.sync, "parallel": parallel, "workers": width,
+            return {"sync": args.sync, "parallel": parallel, "workers": width, "slots": slots,
                     "calls_per_job": calls, "samples": args.samples, "trial": repetition,
                     "p50_ms": round(times[math.ceil(len(times) * .50) - 1], 3),
                     "p95_ms": round(times[math.ceil(len(times) * .95) - 1], 3),
@@ -73,7 +73,15 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=100)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sync", choices=["fsync", "full"], default="full")
+    parser.add_argument("--compare-slots", action="store_true",
+                        help="Alternate one and four backend slots for the same four-candidate job")
     args = parser.parse_args()
+    if min(args.repeat, args.samples) < 1:
+        parser.error("repeat and samples must be positive")
     for i in range(args.repeat):
-        for parallel, width in [(1, 1), (1, 4), (8, 4), (1, 2)]:
-            print(json.dumps(trial(args, parallel, width, i + 1)), flush=True)
+        if args.compare_slots:
+            for slots in ((1, 4) if i % 2 == 0 else (4, 1)):
+                print(json.dumps(trial(args, 1, 4, i + 1, slots)), flush=True)
+        else:
+            for parallel, width in [(1, 1), (1, 4), (8, 4), (1, 2)]:
+                print(json.dumps(trial(args, parallel, width, i + 1)), flush=True)

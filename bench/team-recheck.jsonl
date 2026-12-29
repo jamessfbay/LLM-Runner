@@ -1,0 +1,4 @@
+{"sync": "full", "parallel": 1, "workers": 1, "calls_per_job": 1, "samples": 100, "trial": 1, "p50_ms": 31.309, "p95_ms": 40.017, "jobs_s": 31.1, "calls_s": 31.1}
+{"sync": "full", "parallel": 1, "workers": 4, "calls_per_job": 4, "samples": 100, "trial": 1, "p50_ms": 41.369, "p95_ms": 50.804, "jobs_s": 23.59, "calls_s": 94.37}
+{"sync": "full", "parallel": 8, "workers": 4, "calls_per_job": 4, "samples": 100, "trial": 1, "p50_ms": 159.275, "p95_ms": 208.253, "jobs_s": 48.93, "calls_s": 195.72}
+{"sync": "full", "parallel": 1, "workers": 2, "calls_per_job": 7, "samples": 100, "trial": 1, "p50_ms": 104.147, "p95_ms": 131.411, "jobs_s": 9.37, "calls_s": 65.6}

@@ -5,6 +5,8 @@ headless teams. All three share persistent receipts and a bounded set of
 backend slots. A single request uses a deployment-owned read-only backend.
 Teams can also use disposable, isolated Docker workspaces.
 
+[Alma、Orca 与 LLM-Runner 的功能和性能对比](bench/comparison.zh-CN.md) · [Team benchmarks](bench/team-speed.md)
+
 ## Run an agent team
 
 One operator or AI can submit a goal, follow events, inspect costs and failed
