@@ -1,21 +1,15 @@
 //! Only the operator can select a local image. Task scripts never run on the host.
-use super::{identifier, task::read};
+use super::{identifier, rules::Rules, sandbox::Pool, task::read};
 use crate::{backend, sha};
 use anyhow::{ensure, Context, Result};
 use jsonschema::Validator;
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, path::Path, process::Command, time::Duration};
 
 pub type Rewards = BTreeMap<String, f64>;
 
 enum Grader {
+    Rules(Rules),
     Checks(BTreeMap<String, Validator>),
     Docker { image: String, script: Vec<u8> },
 }
@@ -27,16 +21,25 @@ pub struct Verifier {
 }
 
 // Resolve the tag before spending model tokens. All workers use the same image.
-pub fn image_id(image: &str) -> Result<String> {
+pub fn image_id(image: &str, pooled: bool) -> Result<String> {
     ensure!(
         !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
         "invalid verifier image"
     );
     let mut inspect = Command::new("docker");
-    inspect.args(["image", "inspect", "--format", "{{.Id}}", image]);
+    let format = if pooled {
+        "{{.Id}}{{if .Config.Volumes}} volumes{{end}}"
+    } else {
+        "{{.Id}}"
+    };
+    inspect.args(["image", "inspect", "--format", format, image]);
     let raw = backend::execute(&mut inspect, &[], Duration::from_secs(10))
         .context("Docker unavailable or verifier image missing locally")?;
     let id = std::str::from_utf8(&raw)?.trim();
+    ensure!(
+        !id.ends_with(" volumes"),
+        "pooled image must not declare writable volumes"
+    );
     ensure!(
         id.strip_prefix("sha256:")
             .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -55,11 +58,21 @@ impl Verifier {
         );
         let checks = tests.join("checks.json");
         let script = tests.join("test.sh");
+        let rules = tests.join("rules.json");
         ensure!(
-            checks.try_exists()? != script.try_exists()?,
-            "provide either checks.json or test.sh"
+            usize::from(checks.try_exists()?)
+                + usize::from(script.try_exists()?)
+                + usize::from(rules.try_exists()?)
+                == 1,
+            "provide exactly one of checks.json, rules.json or test.sh"
         );
-        let (grader, digest) = if checks.try_exists()? {
+        let (grader, digest) = if rules.try_exists()? {
+            let bytes = read(&rules)?;
+            (
+                Grader::Rules(Rules::compile(&bytes)?),
+                sha([b"rules-v1:".as_slice(), &bytes].concat()),
+            )
+        } else if checks.try_exists()? {
             let bytes = read(&checks)?;
             let specs: BTreeMap<String, Value> = serde_json::from_slice(&bytes)?;
             ensure!(!specs.is_empty(), "no grading checks");
@@ -88,7 +101,7 @@ impl Verifier {
         })
     }
 
-    pub fn grade(&self, output: &Value) -> Result<(bool, Rewards)> {
+    pub fn grade(&self, output: &Value, encoded: &[u8], pool: &Pool) -> Result<(bool, Rewards)> {
         // Invalid model output is a valid zero. Never give malformed output to a script.
         if !self.schema.is_valid(output) {
             return Ok((false, Rewards::new()));
@@ -98,80 +111,14 @@ impl Verifier {
                 .iter()
                 .map(|(k, v)| (k.clone(), f64::from(v.is_valid(output))))
                 .collect(),
-            Grader::Docker { image, script } => docker(image, script, output)?,
+            Grader::Rules(rules) => rules.grade(output),
+            Grader::Docker { image, script } => pool.grade(image, script, encoded)?,
         };
         Ok((true, rewards))
     }
 }
 
-fn docker(image: &str, script: &[u8], output: &Value) -> Result<Rewards> {
-    let tmp = tempfile::Builder::new().prefix("llm-grader-").tempdir()?;
-    let dir = tmp.path().canonicalize()?;
-    let name = dir
-        .file_name()
-        .unwrap()
-        .to_str()
-        .context("invalid sandbox path")?;
-    let mut cmd = Command::new("docker");
-    cmd.args([
-        "run",
-        "--rm",
-        "--name",
-        name,
-        "--pull=never",
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--user=65534:65534",
-        "--memory=256m",
-        "--cpus=1",
-        "--pids-limit=64",
-        "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=16m,mode=1777",
-        "--tmpfs",
-        "/logs/verifier:rw,nosuid,nodev,noexec,size=1m,mode=1777",
-    ]);
-    for (file, target, data) in [
-        ("test.sh", "/tests/test.sh", script),
-        (
-            "output.json",
-            "/app/output.json",
-            &serde_json::to_vec(output)?[..],
-        ),
-    ] {
-        let path = dir.join(file);
-        fs::write(&path, data)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-        cmd.arg("--mount").arg(format!(
-            "type=bind,source={},target={target},readonly",
-            path.display()
-        ));
-    }
-    cmd.args([
-        "--workdir=/app",
-        "--entrypoint=/bin/sh",
-        image,
-        "-ec",
-        "timeout 30 sh /tests/test.sh >/dev/null 2>&1
-         if [ -f /logs/verifier/reward.json ]; then
-             cat /logs/verifier/reward.json
-         else
-             cat /logs/verifier/reward.txt
-         fi",
-    ]);
-    let raw = backend::execute(&mut cmd, &[], Duration::from_secs(45)).inspect_err(|_| {
-        // Killing a timed-out Docker CLI alone may leave its container running.
-        let _ = Command::new("docker")
-            .args(["rm", "-f", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    })?;
-    parse_rewards(&raw)
-}
-
-fn parse_rewards(raw: &[u8]) -> Result<Rewards> {
+pub(super) fn parse_rewards(raw: &[u8]) -> Result<Rewards> {
     let value: Value = serde_json::from_slice(raw)?;
     let rewards: Rewards = if let Some(score) = value.as_f64() {
         BTreeMap::from([("reward".into(), score)])

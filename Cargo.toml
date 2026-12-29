@@ -1,4 +1,5 @@
 [package]
+default-run = "llm-runner"
 name = "llm-runner"
 version = "0.1.0"
 edition = "2021"
@@ -9,6 +10,7 @@ readme = "README.md"
 keywords = ["agents", "llm", "runtime", "idempotency", "sqlite"]
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 clap = { version = "4", features = ["derive"] }

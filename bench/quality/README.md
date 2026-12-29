@@ -125,13 +125,99 @@ per returned trial. This contains the complete prompt and final object as two
 messages. Runner cannot infer internal tool events from a receipt. Keep these
 files private. Omitting the flag later leaves prior exports in place.
 
+## Resident evaluation service
+
+For repeated jobs, load the dataset and compile its validators once at startup.
+Use the ordinary loopback service token and an operator-selected dataset.
+The example assumes a fresh WAL state and the mock `propose` deployment.
+If the deployment already uses file receipts, omit `--store wal`.
+
+```sh
+target/release/llm-runner --config config.local.json --store wal \
+  --listen 127.0.0.1:8710 --auth-file "$RUNNER_TOKEN_FILE" \
+  --eval-dataset bench/quality/rules --eval-queue 8 --max-in-flight 8
+```
+
+Submit the following body to `POST /v1/eval` with the same Bearer header as
+`POST /v1/run`. Send it to `POST /v1/regrade` to read committed outputs
+without calling the backend. A new experiment needs a new job ID.
+
+```json
+{"job":"rules-smoke","attempts":4,"min_score":1.0}
+```
+
+The service accepts only these three fields. The two numeric fields default
+to 1. HTTP clients cannot set paths, images, scripts, or ATIF export. Use
+`--eval-atif` at startup to store sensitive transcripts for this dataset.
+Restart to pick up changes to the tasks or grading rules. Use the same
+job ID and attempts with regrade after a grading change.
+
+- Without `--eval-dataset` both evaluation routes are disabled.
+- One job runs at a time. Its trials run concurrently on the same Tokio
+  blocking pool and semaphore as `/v1/run`. The FIFO accepts 8 waiting jobs
+  by default, configurable from 1 to 256. The waiting list is in memory.
+- Accepted jobs finish on client disconnect. Ctrl-C drains the queue.
+  After a crash, resubmit with the same ID and inputs to recover from receipts.
+- HTTP 200 contains the CLI report. Check `passed` even on 200. Invalid jobs
+  return 400, absent jobs 404, conflicting jobs 409, oversized bodies 413
+  (4 KiB limit), and a full queue 429. Back off and retry with the same ID.
+
+## Native field checks
+
+Use exactly one of `tests/checks.json`, `tests/rules.json`, or `tests/test.sh`.
+[The rules example](rules/echo/tests/rules.json) selects fields with JSON
+Pointers. Each labeled rule returns 1 or 0. Missing fields score 0, including
+when equality expects null. The full output schema runs first.
+
+| op | Additional fields | Comparison |
+| --- | --- | --- |
+| equals | value | Exact JSON value |
+| exists | none | Pointer resolves, including null |
+| prefix | value | String starts with the supplied string |
+| contains | value | String contains the supplied substring |
+| range | min, max | Inclusive numeric bounds using f64 |
+
+## Reusing grading containers
+
+For trusted grading scripts, opt into a pool of stopped containers. Use
+`--sandbox-pool 2` and `--verifier-image debian:bookworm-slim` for CLI jobs,
+or `--sandbox-pool 2` and `--eval-verifier-image debian:bookworm-slim` with
+`--eval-dataset` on the service. The default pool size is zero.
+
+```sh
+target/release/llm-runner --config config.local.json --max-in-flight 2 \
+  --sandbox-pool 2 eval --dataset bench/quality/docker --job pooled-smoke \
+  --attempts 8 --verifier-image debian:bookworm-slim
+```
+
+The pool size limits idle containers. Use `--max-in-flight` to limit active
+trials. Each grade starts a fresh process, with fresh tmpfs mounts and
+read-only inputs. Runner clears input files on return, discards failed
+containers and removes pooled containers on normal shutdown. Images with
+declared volumes are refused in pool mode. Use a separate deployment per
+trust domain. A forced process exit can leave containers and temporary
+files behind. Keep the default one-shot behavior for independent lifecycles.
+
+## Persistence and incremental exports
+
+The SQLite WAL writer groups up to 32 already queued operations in a
+transaction. There is no timer delaying a single request. A claim must commit
+before execution, and completion must commit before the result is returned.
+A transaction failure fails the entire group. File receipt behavior and the
+default full synchronization policy are unchanged.
+
+Repeated ATIF exports compare the existing file with the new bytes. Identical
+files avoid a second write and sync. Missing or modified files are regenerated
+atomically. The report includes an `atif_reused` count and a flag on each trial.
+Receipt validation and scoring still run on regrade.
+
 ## Verification
 
 ```sh
 cargo test --locked
-cargo test --locked --test eval isolated_script_verifier -- --ignored
+cargo test --locked -- --ignored
 cargo build --release --locked --bin llm-runner --example mock_gateway
 python3 tests/service.py -v
 ```
 
-The ignored container test requires Docker and a cached `debian:bookworm-slim`.
+The ignored container tests require Docker and a cached `debian:bookworm-slim`.

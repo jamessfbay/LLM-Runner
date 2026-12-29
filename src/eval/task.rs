@@ -1,5 +1,5 @@
 use super::{identifier, verifier::Verifier};
-use crate::{bounded, validate, Config, Request, LIMIT, VERSION};
+use crate::{bounded, validate, Config, Request, VERSION};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -65,13 +65,7 @@ impl Task {
     }
 }
 
-pub fn dataset(
-    root: &Path,
-    c: &Config,
-    job: &str,
-    attempts: u16,
-    image: Option<&str>,
-) -> Result<Vec<Task>> {
+pub fn dataset(root: &Path, c: &Config, image: Option<&str>) -> Result<Vec<Task>> {
     let mut tasks = vec![];
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -87,17 +81,10 @@ pub fn dataset(
         }
         let dir = entry.path();
         let task = Task::load(&dir, image).with_context(|| dir.display().to_string())?;
-        let request = task.request(c, job, attempts);
+        let request = task.request(c, "preflight", 1);
         validate(c, &request).with_context(|| task.name.clone())?;
-        ensure!(
-            serde_json::to_vec(&request)?.len() <= LIMIT as usize,
-            "task request too large"
-        );
         tasks.push(task);
-        ensure!(
-            tasks.len() * attempts as usize <= 10_000,
-            "job exceeds 10000 trials"
-        );
+        ensure!(tasks.len() <= 10_000, "job exceeds 10000 trials");
     }
     ensure!(!tasks.is_empty(), "empty dataset");
     tasks.sort_by(|a, b| a.name.cmp(&b.name));

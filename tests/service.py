@@ -1,5 +1,5 @@
 """Integration tests against the release binary. Run from LLM-Runner with Python 3."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -15,10 +15,10 @@ from runner import Mock, ThreadingHTTPServer, config_for, python_mock, request, 
 BIN = Path("target/release/llm-runner")
 
 
-def post(port, key, body):
+def post(port, key, body, route="/v1/run"):
     conn = HTTPConnection("127.0.0.1", port, timeout=8)
     try:
-        conn.request("POST", "/v1/run", json.dumps(body), {"Authorization": "Bearer " + key})
+        conn.request("POST", route, json.dumps(body), {"Authorization": "Bearer " + key})
         res = conn.getresponse()
         return res.status, res.getheader("x-runner-replay"), res.read()
     finally:
@@ -26,6 +26,72 @@ def post(port, key, body):
 
 
 class Service(unittest.TestCase):
+    def test_resident_evaluation_and_offline_grading(self):
+        with TemporaryDirectory() as root, python_mock() as (gateway, stats):
+            config, key = config_for(Path(root).resolve(), f"http://127.0.0.1:{gateway}/mock")
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), operations=["propose"])))
+            dataset = Path(__file__).resolve().parents[1] / "bench/quality/rules"
+            token = key.read_text()
+            job = dict(job="service", attempts=8)
+            with service(BIN, config, key, 4, store="wal") as port:
+                self.assertEqual(post(port, token, job, "/v1/eval")[0], 404)
+            with service(BIN, config, key, 4, store="wal", extra=["--eval-dataset", dataset, "--eval-atif"]) as port:
+                def evaluate(body, action="/v1/eval"):
+                    return post(port, token, body, action)
+                self.assertEqual(post(port, "bad", job, "/v1/eval")[0], 401)
+                self.assertEqual(evaluate(job, "/v1/regrade")[0], 404)
+                for patch in (dict(attempts=0), dict(job="../other"), dict(atif=True),
+                              dict(min_score=1.1), dict(dataset="/tmp"), dict(verifier_image="bad")):
+                    self.assertEqual(evaluate(dict(job, **patch))[0], 400)
+                self.assertEqual(stats()["calls"], 0)
+                for action, hits in [("/v1/eval", 0), ("/v1/eval", 8), ("/v1/regrade", 0)]:
+                    status, _, raw = evaluate(job, action)
+                    self.assertEqual(status, 200, raw)
+                    data = json.loads(raw)
+                    self.assertTrue(data["passed"])
+                    self.assertEqual(data["replayed"], hits)
+                    self.assertEqual(data["atif_reused"], 8 if hits or action == "/v1/regrade" else 0)
+                    self.assertEqual(data["valid"], 8)
+                    self.assertEqual(data["regrade"], action == "/v1/regrade")
+                self.assertEqual(evaluate(dict(job, attempts=9))[0], 409)
+                self.assertEqual(stats()["calls"], 8)
+
+    def test_eval_queue_and_run_share_capacity(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class BlockingMock(Mock):
+            def do_POST(self):
+                entered.set()
+                release.wait(7)
+                super().do_POST()
+
+        with TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), BlockingMock) as gateway:
+            gateway.calls, gateway.ports, gateway.lock = [], set(), threading.Lock()
+            threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            try:
+                config, key = config_for(Path(root).resolve(), f"http://127.0.0.1:{gateway.server_port}/mock")
+                config.write_text(json.dumps(dict(json.loads(config.read_text()), operations=["propose", "echo"])))
+                dataset = Path(__file__).resolve().parents[1] / "bench/quality/mock"
+                extra = ["--eval-dataset", dataset, "--eval-queue", "1"]
+                token = key.read_text()
+                with service(BIN, config, key, 1, extra=extra) as port, ThreadPoolExecutor(3) as pool:
+                    first = pool.submit(post, port, token, dict(job="first"), "/v1/eval")
+                    try:
+                        self.assertTrue(entered.wait(4))
+                        self.assertEqual(post(port, token, request(1, "busy"))[0], 429)
+                        later = [pool.submit(post, port, token, dict(job=name), "/v1/eval")
+                                 for name in ("second", "third")]
+                        done, pending = wait(later, timeout=3, return_when=FIRST_COMPLETED)
+                        self.assertEqual(len(done), 1)
+                        self.assertEqual(done.pop().result()[0], 429)
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result()[0], 200)
+                    self.assertEqual(pending.pop().result()[0], 200)
+                    self.assertEqual(len(gateway.calls), 2)
+            finally:
+                gateway.shutdown()
+
     def test_bound_receipts_and_restarts(self):
         for store in ("files", "wal"):
             with self.subTest(store=store), TemporaryDirectory() as root, python_mock() as (gateway, stats):

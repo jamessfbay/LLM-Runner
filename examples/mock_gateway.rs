@@ -23,6 +23,7 @@ type Shared = Arc<Mutex<Calls>>;
 async fn echo(
     State(calls): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(data): Json<Value>,
 ) -> Result<Json<Value>, StatusCode> {
@@ -33,14 +34,40 @@ async fn echo(
     if data["mode"] != "read_only" || headers.get("idempotency-key").is_none_or(|v| v != binding) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut calls = calls.lock().unwrap();
-    if !calls.ids.insert(binding.to_owned()) {
-        return Err(StatusCode::CONFLICT);
+    {
+        let mut calls = calls.lock().unwrap();
+        if !calls.ids.insert(binding.to_owned()) {
+            return Err(StatusCode::CONFLICT);
+        }
+        calls.clients.insert(peer);
     }
-    calls.clients.insert(peer);
+    let reply = if uri.path() == "/team" {
+        let prompt: Value = serde_json::from_str(text).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let output = match prompt["role"].as_str() {
+            Some("plan") => {
+                json!({"builder":"Minimize the change.","operator":"Prioritize rollback."})
+            }
+            Some("work") => {
+                let mut checks = vec!["Measure P95 before and after."];
+                if prompt["context"]["feedback"]["feedback"].is_string()
+                    && data["agent"] == "operator"
+                {
+                    checks.push("Restart during a write and verify the receipt.");
+                }
+                json!({"proposal":"Canary grouped writes on one worker.","checks":checks,"rollback":"Restore single writes."})
+            }
+            Some("review") => {
+                json!({"accept":prompt["context"]["candidate"]["failed"]==json!([]),"feedback":"Add a restart check."})
+            }
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        json!({"output":output,"usage_tokens":10})
+    } else {
+        json!({"output":{"text":format!("mock: {text}")}})
+    };
     Ok(Json(json!({
         "protocol":"llm-runner/v1", "binding":binding, "status":"returned",
-        "reply":{"output":{"text":format!("mock: {text}")}}
+        "reply":reply
     })))
 }
 
@@ -58,6 +85,7 @@ fn main() -> std::io::Result<()> {
             println!("{}", listener.local_addr()?.port());
             let app = Router::new()
                 .route("/mock", post(echo))
+                .route("/team", post(echo))
                 .route("/stats", get(stats))
                 .with_state(Shared::default());
             axum::serve(

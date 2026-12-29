@@ -3,3 +3,4 @@
 *.local.json
 .env*
 __pycache__/
+*.local.token

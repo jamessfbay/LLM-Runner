@@ -1,10 +1,10 @@
+mod wal;
 use anyhow::{ensure, Context, Result};
 use clap::ValueEnum;
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    sync::Mutex,
 };
 use std::{
     fs::File,
@@ -22,7 +22,7 @@ pub enum StoreMode {
 
 pub enum Store {
     Files(Writer),
-    Wal(Mutex<Connection>),
+    Wal(wal::Wal),
 }
 
 pub enum Claim {
@@ -68,17 +68,14 @@ impl Store {
                 id TEXT PRIMARY KEY, body BLOB NOT NULL, finished INTEGER NOT NULL
             ) WITHOUT ROWID;",
         )?;
-        Ok(Self::Wal(Mutex::new(conn)))
+        Ok(Self::Wal(wal::Wal::new(conn)?))
     }
 
     // Regrading must never claim a missing receipt or start an inference.
     pub fn read(&self, root: &Path, key: &str) -> Result<Vec<u8>> {
         match self {
             Self::Files(_) => Ok(fs::read(root.join(format!("{key}.json")))?),
-            Self::Wal(conn) => Ok(conn
-                .lock()
-                .map_err(|_| io::Error::other("database unavailable"))?
-                .query_row("SELECT body FROM receipts WHERE id=?1", [key], |r| r.get(0))?),
+            Self::Wal(conn) => conn.read(key),
         }
     }
 
@@ -98,40 +95,14 @@ impl Store {
                 writer.save(&path, pending)?;
                 Ok(Claim::Acquired(Some(lock)))
             }
-            Self::Wal(conn) => {
-                let conn = conn
-                    .lock()
-                    .map_err(|_| io::Error::other("database unavailable"))?;
-                // Commit before dispatch. The mutex is never held across an agent call.
-                let inserted = conn.execute(
-                    "INSERT INTO receipts VALUES (?1, ?2, 0) ON CONFLICT(id) DO NOTHING",
-                    params![key, pending],
-                )?;
-                if inserted == 0 {
-                    return Ok(Claim::Existing(conn.query_row(
-                        "SELECT body FROM receipts WHERE id=?1",
-                        [key],
-                        |r| r.get(0),
-                    )?));
-                }
-                Ok(Claim::Acquired(None))
-            }
+            Self::Wal(conn) => conn.begin(key, pending),
         }
     }
 
     pub fn finish(&self, root: &Path, key: &str, pending: &[u8], bytes: &[u8]) -> Result<()> {
         match self {
             Self::Files(writer) => writer.save(&root.join(format!("{key}.json")), bytes),
-            Self::Wal(conn) => {
-                let conn = conn
-                    .lock()
-                    .map_err(|_| io::Error::other("database unavailable"))?;
-                let updated = conn.execute(
-                    "UPDATE receipts SET body=?1, finished=1 WHERE id=?2 AND finished=0 AND body=?3",
-                    params![bytes, key, pending])?;
-                ensure!(updated == 1, "pending receipt changed");
-                Ok(())
-            }
+            Self::Wal(conn) => conn.finish(key, pending, bytes),
         }
     }
 }
@@ -166,6 +137,17 @@ impl Writer {
             #[cfg(not(target_os = "macos"))]
             SyncMode::Full => file.sync_all(),
         }
+    }
+
+    // Compare bytes, not just timestamps. Repair truncated or changed exports.
+    pub fn save_if_changed(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_file() && meta.len() == bytes.len() as u64 && fs::read(path)? == bytes {
+                return Ok(true);
+            }
+        }
+        self.save(path, bytes)?;
+        Ok(false)
     }
 
     pub fn save(&self, path: &Path, bytes: &[u8]) -> Result<()> {

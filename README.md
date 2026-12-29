@@ -1,13 +1,26 @@
 # LLM-Runner
 
-A Rust execution engine for scoped, read-only agent tasks. Run a single request from
-the command line or keep a local HTTP service running. Both paths use the same
-request format, deployment policy and persistent receipts.
+A Rust execution engine for individual agent requests, quality evaluation and
+headless teams. All three share persistent receipts and a bounded set of
+backend slots. A single request uses a deployment-owned read-only backend.
+Teams can also use disposable, isolated Docker workspaces.
 
-Use it when a host needs a structured response from an agent and must avoid
-dispatching the same work twice after a timeout or restart. The host owns
-authorization and business decisions. The backend owns the model and tool loop.
-LLM-Runner does not host conversational sessions or approve actions.
+## Run an agent team
+
+One operator or AI can submit a goal, follow events, inspect costs and failed
+checks, and cancel the job. The team plans, races candidates, grades them and
+iterates on review feedback until acceptance or a configured limit.
+
+Run a two-round example locally with a synthetic gateway and no model key.
+
+```sh
+cargo build --release --locked --bins --example mock_gateway
+python3 bench/team_demo.py
+```
+
+See the [operator guide](TEAM.md) for CLI, MCP, HTTP, approval and recovery,
+the [team profile](team.example.json) for a starting point, and the
+[team benchmark](bench/team-speed.md) for submission-to-SSE measurements.
 
 ## Native quality evaluation
 
@@ -15,6 +28,12 @@ Use `eval` to run a dataset through the same Rust execution path as stdin
 and HTTP. Use `regrade` to score existing receipts without model calls.
 The [quality workflow](bench/quality/README.md) includes runnable examples,
 planning and review fixtures, Docker grading and optional ATIF v2 export.
+
+Enable the [resident evaluation service](bench/quality/README.md#resident-evaluation-service)
+with `--eval-dataset` to evaluate or regrade jobs over authenticated HTTP.
+It reuses compiled rules, shares a concurrency limit with ordinary requests,
+and supports an optional pool of stopped Docker containers.
+See [local evaluation benchmarks](bench/eval-speed.md) for measured changes.
 
 ## Benchmark: LLM-Runner vs. Orca Agent Engine
 
@@ -33,7 +52,7 @@ No LLM inference, tools or replay hits. Lower latency is better.
 turn. Orca runs a managed session through a worker and an SSE event stream. Its
 [PostgreSQL transcript tail polls every 500 ms by default](https://github.com/orca-ae/orca-agent-engine/blob/980c2c68cbf7a2b72b796c4c71f737b36853cb94/packages/transcript-store/src/postgres-store.ts#L27).
 LLM-Runner returns a receipt directly after a local HTTP gateway responds and
-the result is committed. It does not provide the same session infrastructure.
+the result is committed. The optional team queue has its own [separate benchmark](bench/team-speed.md).
 
 **The 1,093x ratio is not a general agent or inference speedup.** It is the
 median P50 ratio for this mock workload with an opt-in setting that trades away

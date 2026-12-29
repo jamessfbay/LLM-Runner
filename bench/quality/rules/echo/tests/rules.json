@@ -1,0 +1,4 @@
+{
+  "echo": {"op": "equals", "pointer": "/text", "value": "mock: Review this plan.\n"},
+  "prefix": {"op": "prefix", "pointer": "/text", "value": "mock: "}
+}

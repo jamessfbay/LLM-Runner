@@ -2,6 +2,7 @@ mod backend;
 mod eval;
 mod server;
 mod storage;
+mod team;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
@@ -13,6 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -34,6 +36,11 @@ struct Cli {
     auth_file: Option<PathBuf>,
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=256))]
     max_in_flight: u16,
+    /// Retain up to this many stopped grading containers per dataset.
+    #[arg(long, global=true, default_value_t=0, value_parser=clap::value_parser!(u16).range(0..=256))]
+    sandbox_pool: u16,
+    #[command(flatten)]
+    service: server::Options,
     /// Keep full barriers unless explicitly opting into OS fsync semantics.
     #[arg(long, value_enum, default_value_t)]
     sync: storage::SyncMode,
@@ -41,7 +48,7 @@ struct Cli {
     store: storage::StoreMode,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     scope: Vec<String>,
@@ -144,6 +151,7 @@ impl std::fmt::Display for SchemaMismatch {
 }
 
 fn run(c: &Config, store: &storage::Store, r: Request) -> Result<Receipt> {
+    ensure!(!r.request_id.starts_with("team:"), InvalidRequest);
     let validator = c
         .verify_schema
         .then(|| jsonschema::validator_for(&r.output_schema))
@@ -221,19 +229,41 @@ impl std::fmt::Display for InvalidRequest {
     }
 }
 
+struct Engine {
+    config: Config,
+    store: storage::Store,
+    sync: storage::SyncMode,
+    slots: Arc<tokio::sync::Semaphore>,
+    capacity: usize,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config: Config = serde_json::from_slice(&bounded(File::open(cli.config)?)?)?;
+    ensure!(
+        !matches!(config.backend, backend::Backend::Workspace { .. }),
+        "workspace backends require a team profile"
+    );
     let writer = storage::Store::open(&config.state, cli.store, cli.sync)?;
+    let capacity = usize::from(cli.max_in_flight);
+    let engine = Arc::new(Engine {
+        config,
+        store: writer,
+        sync: cli.sync,
+        capacity,
+        slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+    });
+    let pool = usize::from(cli.sandbox_pool);
     if let Some(command) = cli.command {
         ensure!(cli.listen.is_none(), "jobs cannot use --listen");
-        return command.run(&config, &writer, cli.sync, cli.max_in_flight as usize);
+        return command.run(engine, pool);
     }
     if let (Some(addr), Some(token)) = (cli.listen, cli.auth_file) {
-        return server::serve(config, writer, addr, token, cli.max_in_flight as usize);
+        return server::serve(engine, addr, token, cli.service, pool);
     }
+    ensure!(pool == 0, "--sandbox-pool requires an evaluation dataset");
     let r = serde_json::from_slice(&bounded(io::stdin().lock())?)?;
-    let result = run(&config, &writer, r)?;
+    let result = run(&engine.config, &engine.store, r)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&result.bytes)?;
     stdout.write_all(b"\n")?;

@@ -40,10 +40,10 @@ class Mock(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def service(binary, config, key, capacity, sync="full", store="files"):
+def service(binary, config, key, capacity, sync="full", store="files", extra=()):
     child = subprocess.Popen([binary, "--config", config, "--listen", "127.0.0.1:0",
                               "--auth-file", key, "--max-in-flight", str(capacity),
-                              "--sync", sync, "--store", store],
+                              "--sync", sync, "--store", store, *extra],
                              stderr=subprocess.PIPE, text=True)
     try:
         line = child.stderr.readline()

@@ -1,21 +1,22 @@
 mod atif;
+pub(crate) mod rules;
+mod sandbox;
 mod task;
-mod verifier;
+pub(crate) mod verifier;
 
 use crate::{
-    binding, execute, receipt_key, sha,
-    storage::{Store, SyncMode, Writer},
-    Config, Conflict, DispatchFailed, Receipt, Request,
+    binding, execute, receipt_key, sha, storage::Writer, Conflict, DispatchFailed, Engine, Receipt,
+    Request,
 };
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
     io,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::Arc,
     time::Instant,
 };
 use task::Task;
@@ -33,23 +34,97 @@ pub enum Command {
 pub struct Options {
     #[arg(long)]
     dataset: PathBuf,
+    /// Opt in to running tests/test.sh in this preinstalled local Docker image.
+    #[arg(long)]
+    verifier_image: Option<String>,
+    #[command(flatten)]
+    submission: Submission,
+}
+
+#[derive(Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
     /// Stable job ID. Choose a fresh one for an independent experiment.
     #[arg(long)]
     job: String,
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u16).range(1..=1000))]
+    #[serde(default = "one")]
     attempts: u16,
-    /// Opt in to running tests/test.sh in this preinstalled local Docker image.
-    #[arg(long)]
-    verifier_image: Option<String>,
     /// Include the prompt and output in a private ATIF v2 transcript per trial.
     #[arg(long)]
-    atif: bool,
+    #[serde(skip)]
+    pub(crate) atif: bool,
     /// Return nonzero below this average reward. Invalid trials always fail the job.
     #[arg(long, default_value_t = 1.0)]
+    #[serde(default = "perfect")]
     min_score: f64,
 }
 
-fn identifier(name: &str) -> Result<()> {
+fn one() -> u16 {
+    1
+}
+fn perfect() -> f64 {
+    1.0
+}
+
+pub struct Suite {
+    engine: Arc<Engine>,
+    tasks: Vec<Task>,
+    pool: sandbox::Pool,
+}
+
+impl Suite {
+    pub fn load(
+        engine: Arc<Engine>,
+        path: &std::path::Path,
+        image: Option<&str>,
+        limit: usize,
+    ) -> Result<Arc<Self>> {
+        ensure!(
+            limit == 0 || image.is_some(),
+            "--sandbox-pool requires a verifier image"
+        );
+        let image = image
+            .map(|name| verifier::image_id(name, limit > 0))
+            .transpose()?;
+        let tasks = task::dataset(path, &engine.config, image.as_deref())?;
+        Ok(Arc::new(Self {
+            engine,
+            tasks,
+            pool: sandbox::Pool::new(limit),
+        }))
+    }
+
+    pub fn validate(&self, opts: &Submission) -> Result<()> {
+        identifier(&opts.job)?;
+        ensure!(
+            (1..=1000).contains(&opts.attempts)
+                && self.tasks.len() * usize::from(opts.attempts) <= 10_000,
+            "invalid job size"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&opts.min_score),
+            "min-score must be in [0,1]"
+        );
+        Ok(())
+    }
+
+    pub fn evaluate(self: &Arc<Self>, opts: Submission, regrade: bool) -> Result<Value> {
+        self.validate(&opts)?;
+        let job = Arc::new(Job {
+            suite: self.clone(),
+            writer: Writer::new(self.engine.sync),
+            dir: self.engine.config.state.join("jobs").join(&opts.job),
+            opts,
+            regrade,
+        });
+        let _lock = job.prepare(&self.tasks)?;
+        let trials = tokio::runtime::Handle::current().block_on(job.schedule())?;
+        job.report(trials)
+    }
+}
+
+pub(crate) fn identifier(name: &str) -> Result<()> {
     ensure!(
         (1..=80).contains(&name.len())
             && name
@@ -60,12 +135,11 @@ fn identifier(name: &str) -> Result<()> {
     Ok(())
 }
 
-struct Job<'a> {
-    config: &'a Config,
-    store: &'a Store,
+struct Job {
+    suite: Arc<Suite>,
     writer: Writer,
     dir: PathBuf,
-    opts: &'a Options,
+    opts: Submission,
     regrade: bool,
 }
 
@@ -77,6 +151,7 @@ struct Trial {
     source: Option<&'static str>,
     output_sha256: Option<String>,
     usage_tokens: Option<u64>,
+    atif_reused: bool,
     execution_ms: Option<f64>,
     verification_ms: Option<f64>,
     schema_valid: Option<bool>,
@@ -85,34 +160,33 @@ struct Trial {
     error: Option<&'static str>,
 }
 
-impl Job<'_> {
+impl Job {
     fn prepare(&self, tasks: &[Task]) -> Result<File> {
         let manifest = self.dir.join("manifest.json");
         if !self.regrade {
             fs::create_dir_all(&self.dir)?;
         }
         let lock = File::open(&self.dir).context("job does not exist")?;
-        lock.try_lock().context("job already running")?;
+        lock.try_lock().context(Conflict::Running)?;
         // Pin the complete input set before the first dispatch. A changed grader
         // can be used offline, but cannot silently replace the original benchmark.
         let inputs = tasks
             .iter()
             .map(|task| {
-                let first = task.request(self.config, &self.opts.job, 1);
-                Ok(json!({"task":task.name,"binding":binding(self.config,&first)?}))
+                let first = task.request(&self.suite.engine.config, &self.opts.job, 1);
+                let size = serde_json::to_vec(&first)?.len() + self.opts.attempts.ilog10() as usize;
+                ensure!(size <= crate::LIMIT as usize, "task request too large");
+                Ok(json!({"task":task.name,"binding":binding(&self.suite.engine.config,&first)?}))
             })
             .collect::<Result<Vec<_>>>()?;
         let identity = json!({"attempts":self.opts.attempts,"tasks":inputs});
         let graders = tasks.iter().map(|t| &t.verifier.digest).collect::<Vec<_>>();
         if manifest.try_exists()? {
             let saved: Value = serde_json::from_reader(File::open(manifest)?)?;
-            ensure!(
-                saved["inputs"] == identity,
-                "job inputs changed, use a new job ID or restore original inputs"
-            );
+            ensure!(saved["inputs"] == identity, Conflict::Binding);
             ensure!(
                 self.regrade || saved["graders"] == json!(graders),
-                "grading rules changed, use regrade or a new job ID"
+                Conflict::Binding
             );
         } else {
             ensure!(!self.regrade, "job manifest missing");
@@ -127,18 +201,20 @@ impl Job<'_> {
     fn obtain(&self, request: &Request) -> Result<Receipt> {
         if self.regrade {
             let bytes = self
+                .suite
+                .engine
                 .store
-                .read(&self.config.state, &receipt_key(request)?)?;
+                .read(&self.suite.engine.config.state, &receipt_key(request)?)?;
             return Ok(Receipt {
                 bytes,
                 replay: true,
             });
         }
-        execute(self.config, self.store, request)
+        execute(&self.suite.engine.config, &self.suite.engine.store, request)
     }
 
     fn trial(&self, task: &Task, attempt: u16) -> Result<Trial> {
-        let request = task.request(self.config, &self.opts.job, attempt);
+        let request = task.request(&self.suite.engine.config, &self.opts.job, attempt);
         let mut trial = Trial {
             task: task.name.clone(),
             attempt,
@@ -146,6 +222,7 @@ impl Job<'_> {
             source: None,
             output_sha256: None,
             usage_tokens: None,
+            atif_reused: false,
             execution_ms: None,
             verification_ms: None,
             schema_valid: None,
@@ -174,7 +251,7 @@ impl Job<'_> {
             trial.error = Some("invalid_receipt");
             return Ok(trial);
         };
-        if saved["binding"] != binding(self.config, &request)?
+        if saved["binding"] != binding(&self.suite.engine.config, &request)?
             || saved["request_id"] != request.request_id
         {
             trial.error = Some("binding_conflict");
@@ -185,7 +262,8 @@ impl Job<'_> {
             return Ok(trial);
         }
         let output = &saved["output"];
-        let digest = sha(serde_json::to_vec(output)?);
+        let encoded = serde_json::to_vec(output)?;
+        let digest = sha(&encoded);
         if !output.is_object() || saved["output_sha256"] != digest {
             trial.error = Some("invalid_receipt");
             return Ok(trial);
@@ -206,11 +284,11 @@ impl Job<'_> {
             let path = self
                 .dir
                 .join(format!("{}.{}.atif.jsonl", task.name, attempt));
-            self.writer
-                .save(&path, &atif::export(self.config, &request, &saved)?)?;
+            let bytes = atif::export(&self.suite.engine.config, &request, &saved)?;
+            trial.atif_reused = self.writer.save_if_changed(&path, &bytes)?;
         }
         let started = Instant::now();
-        let grade = task.verifier.grade(output);
+        let grade = task.verifier.grade(output, &encoded, &self.suite.pool);
         trial.verification_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         match grade {
             Ok((valid, rewards)) => {
@@ -227,85 +305,52 @@ impl Job<'_> {
         Ok(trial)
     }
 
-    fn schedule(&self, tasks: &[Task], capacity: usize) -> Result<Vec<Trial>> {
+    // Both CLI and daemon use the runtime's bounded blocking workers. At most
+    // capacity trials are outstanding, including calls from the /v1/run route.
+    async fn schedule(self: &Arc<Self>) -> Result<Vec<Trial>> {
+        let engine = &self.suite.engine;
         let attempts = usize::from(self.opts.attempts);
-        let total = tasks.len() * attempts;
-        // Keep pooled HTTP connections alive across all scoped worker threads.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let cursor = AtomicUsize::new(0);
+        let total = self.suite.tasks.len() * attempts;
         let mut trials = Vec::with_capacity(total);
-        std::thread::scope(|scope| -> Result<()> {
-            let workers = (0..capacity.min(total))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let _runtime = runtime.enter();
-                        let mut results = vec![];
-                        loop {
-                            let i = cursor.fetch_add(1, Ordering::Relaxed);
-                            if i >= total {
-                                break;
-                            }
-                            results
-                                .push(self.trial(&tasks[i / attempts], (i % attempts + 1) as u16)?);
-                        }
-                        Ok::<_, anyhow::Error>(results)
-                    })
-                })
-                .collect::<Vec<_>>();
-            for worker in workers {
-                trials.extend(
-                    worker
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("trial worker failed"))??,
-                );
+        let mut active = tokio::task::JoinSet::new();
+        let mut next = 0;
+        let mut failure = None;
+        loop {
+            while failure.is_none() && next < total && active.len() < engine.capacity {
+                let slot = engine.slots.clone().acquire_owned().await?;
+                let job = self.clone();
+                let index = next;
+                next += 1;
+                active.spawn_blocking(move || {
+                    let _slot = slot;
+                    job.trial(
+                        &job.suite.tasks[index / attempts],
+                        (index % attempts + 1) as u16,
+                    )
+                });
             }
-            Ok(())
-        })?;
+            let Some(joined) = active.join_next().await else {
+                break;
+            };
+            match joined.context("trial worker failed").and_then(|v| v) {
+                Ok(t) => trials.push(t),
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
         trials.sort_by(|a, b| (&a.task, a.attempt).cmp(&(&b.task, b.attempt)));
         Ok(trials)
     }
-}
 
-impl Command {
-    pub fn run(
-        &self,
-        config: &Config,
-        store: &Store,
-        sync: SyncMode,
-        capacity: usize,
-    ) -> Result<()> {
-        let regrade = matches!(self, Self::Regrade(_));
-        let (Self::Eval(opts) | Self::Regrade(opts)) = self;
-        identifier(&opts.job)?;
-        ensure!(
-            (0.0..=1.0).contains(&opts.min_score),
-            "min-score must be in [0,1]"
-        );
-        let image = opts
-            .verifier_image
-            .as_deref()
-            .map(verifier::image_id)
-            .transpose()?;
-        let tasks = task::dataset(
-            &opts.dataset,
-            config,
-            &opts.job,
-            opts.attempts,
-            image.as_deref(),
-        )?;
-        let job = Job {
-            config,
-            store,
-            writer: Writer::new(sync),
-            dir: config.state.join("jobs").join(&opts.job),
-            opts,
-            regrade,
-        };
-        let _lock = job.prepare(&tasks)?;
-        let trials = job.schedule(&tasks, capacity)?;
+    fn report(&self, trials: Vec<Trial>) -> Result<Value> {
+        let config = &self.suite.engine.config;
+        let tasks = &self.suite.tasks;
+        let opts = &self.opts;
+        let regrade = self.regrade;
         let mut times = trials
             .iter()
             .filter_map(|t| t.execution_ms)
@@ -334,6 +379,7 @@ impl Command {
             "job":opts.job,"agent":config.agent,"model":config.model,"revision":config.revision,
             "regrade":regrade,"graders":graders,"min_score":opts.min_score,"passed":passed,
             "total":trials.len(),"valid":valid,"invalid":trials.len()-valid,"mean_reward":mean,
+            "atif_reused":trials.iter().filter(|t| t.atif_reused).count(),
             "replayed":trials.iter().filter(|t|t.source==Some("replay")).count(),
             "fresh_p50_ms":percentile(50),"fresh_p95_ms":percentile(95),
             "known_fresh_tokens":tokens,"unknown_fresh_usage":unknown_usage,
@@ -342,18 +388,33 @@ impl Command {
         let file = if regrade {
             "regrade.json"
         } else if trials.iter().all(|t| t.source == Some("replay"))
-            && job.dir.join("result.json").try_exists()?
+            && self.dir.join("result.json").try_exists()?
         {
             "replay.json"
         } else {
             "result.json"
         };
-        job.writer
-            .save(&job.dir.join(file), &serde_json::to_vec_pretty(&report)?)?;
+        self.writer
+            .save(&self.dir.join(file), &serde_json::to_vec_pretty(&report)?)?;
+        Ok(report)
+    }
+}
+
+impl Command {
+    pub fn run(self, engine: Arc<Engine>, pool: usize) -> Result<()> {
+        let regrade = matches!(self, Self::Regrade(_));
+        let (Self::Eval(opts) | Self::Regrade(opts)) = self;
+        let suite = Suite::load(engine, &opts.dataset, opts.verifier_image.as_deref(), pool)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let _guard = runtime.enter();
+        let report = suite.evaluate(opts.submission, regrade)?;
         serde_json::to_writer(io::stdout().lock(), &report)?;
         println!();
         ensure!(
-            passed,
+            report["passed"] == true,
             "job did not meet the quality threshold or has invalid trials"
         );
         Ok(())

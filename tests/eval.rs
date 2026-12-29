@@ -104,7 +104,12 @@ fn independent_attempts_replay_and_offline_grading() {
         assert_eq!(records[0]["meta"]["schema_version"], "ATIF-v2.0");
         assert_eq!(records[4]["step"]["source"], "agent");
         let saved = fs::read(dir.join("result.json")).unwrap();
+        let damaged = dir.join("a.1.atif.jsonl");
+        let original_trace = fs::read(&damaged).unwrap();
+        fs::write(&damaged, vec![0u8; original_trace.len()]).unwrap();
         let resumed = f.report(store, "eval", &args, true);
+        assert_eq!(resumed["atif_reused"], 2);
+        assert_eq!(fs::read(&damaged).unwrap(), original_trace);
         assert_eq!(resumed["replayed"], 3);
         assert_eq!(resumed["known_fresh_tokens"], 0);
         assert!(resumed["fresh_p50_ms"].is_null());
@@ -116,6 +121,7 @@ fn independent_attempts_replay_and_offline_grading() {
         .unwrap();
         assert!(!f.invoke(store, "eval", &args).status.success());
         let changed = f.report(store, "regrade", &args, false);
+        assert_eq!(changed["atif_reused"], 3);
         assert_eq!(changed["mean_reward"], 0.5);
         assert_eq!(changed["invalid"], 0);
         assert_eq!(fs::read(dir.join("result.json")).unwrap(), saved);

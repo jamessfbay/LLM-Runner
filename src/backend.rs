@@ -9,9 +9,14 @@ use std::{
     time::Instant,
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Backend {
+    Workspace {
+        image: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
     Codex {
         binary: PathBuf,
         api_key_file: PathBuf,
@@ -125,7 +130,7 @@ impl Backend {
         binding: &str,
         budget: Duration,
     ) -> Result<Reply> {
-        let payload = Payload {
+        let mut payload = Payload {
             request: r,
             binding,
             agent: &c.agent,
@@ -135,6 +140,39 @@ impl Backend {
             timeout_seconds: budget.as_secs(),
         };
         let raw = match self {
+            Self::Workspace { image, args } => {
+                payload.mode = "ephemeral_workspace";
+                let name = format!("runner-{}-{}", std::process::id(), &binding[..24]);
+                let mut cmd = Command::new("docker");
+                cmd.args([
+                    "run",
+                    "--pull=never",
+                    "--rm",
+                    "--name",
+                    &name,
+                    "-i",
+                    "--network=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--user=65534:65534",
+                    "--pids-limit=64",
+                    "--memory=512m",
+                    "--cpus=1",
+                    "--tmpfs=/workspace:rw,nosuid,nodev,size=64m,mode=0700,uid=65534,gid=65534",
+                    "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
+                    "--workdir=/workspace",
+                    image,
+                ])
+                .args(args);
+                let result = execute(&mut cmd, &serde_json::to_vec(&payload)?, budget);
+                if result.is_err() {
+                    let mut cleanup = Command::new("docker");
+                    cleanup.args(["rm", "-f", &name]);
+                    let _ = execute(&mut cleanup, &[], Duration::from_secs(5));
+                }
+                result?
+            }
             Self::Http {
                 endpoint,
                 bearer_file,

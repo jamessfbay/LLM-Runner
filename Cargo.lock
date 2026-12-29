@@ -899,6 +899,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "futures-util",
  "jsonschema",
  "libc",
  "reqwest",
