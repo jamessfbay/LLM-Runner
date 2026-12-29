@@ -8,7 +8,7 @@ use axum::{
     extract::{Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Router,
 };
 use sha2::{Digest, Sha256};
@@ -140,7 +140,9 @@ pub fn serve(
         .enable_all()
         .build()?
         .block_on(async {
-            let mut app = Router::new().route("/v1/run", post(dispatch));
+            let mut app = Router::new()
+                .route("/v1/run", post(dispatch))
+                .route("/v1/worker", get(capacity));
             let worker = worker.map(tokio::spawn);
             if worker.is_some() {
                 app = app
@@ -207,6 +209,19 @@ async fn authorize(
     next.run(request).await
 }
 
+async fn capacity(State(state): State<Arc<Deployment>>) -> Response {
+    let c = &state.engine.config;
+    let slots = state.engine.slots.available_permits();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(serde_json::json!({
+            "protocol":crate::VERSION,"model":c.model,"scope":c.scope,"operations":c.operations,
+            "agent":c.agent,"revision":c.revision,"available":slots
+        })),
+    )
+        .into_response()
+}
+
 async fn dispatch(State(state): State<Arc<Deployment>>, request: Request) -> Response {
     let eval = request.uri().path() != "/v1/run";
     let regrade = request.uri().path() == "/v1/regrade";
@@ -214,7 +229,12 @@ async fn dispatch(State(state): State<Arc<Deployment>>, request: Request) -> Res
         None
     } else {
         let Ok(permit) = state.engine.slots.clone().try_acquire_owned() else {
-            return (StatusCode::TOO_MANY_REQUESTS, "runner busy").into_response();
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("x-runner-admission", "rejected")],
+                "runner busy",
+            )
+                .into_response();
         };
         Some(permit)
     };

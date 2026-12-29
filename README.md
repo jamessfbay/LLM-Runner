@@ -24,6 +24,15 @@ See the [operator guide](TEAM.md) for CLI, MCP, HTTP, approval and recovery,
 the [team profile](team.example.json) for a starting point, and the
 [team benchmark](bench/team-speed.md) for submission-to-SSE measurements.
 
+### Plan dependent tasks and repair code
+
+Enable the [Commander workflow](COMMANDER.md) to plan dependent tasks, run
+independent nodes in parallel and send compiler or test diagnostics back to
+the team. The [example profile](commander.example.json) checks Rust code
+in a disposable container. With the release binaries above and a local
+`rust:1.89-bookworm` Docker image, run `python3 bench/commander_demo.py`.
+The model replies are scripted. The compiler and tests run for real.
+
 ## Native quality evaluation
 
 Use `eval` to run a dataset through the same Rust execution path as stdin

@@ -41,7 +41,10 @@ async fn echo(
         }
         calls.clients.insert(peer);
     }
-    let reply = if uri.path() == "/team" {
+    let reply = if uri.path() == "/commander" {
+        let prompt: Value = serde_json::from_str(text).map_err(|_| StatusCode::BAD_REQUEST)?;
+        json!({"output":commander(&prompt)?,"usage_tokens":10})
+    } else if uri.path() == "/team" {
         let prompt: Value = serde_json::from_str(text).map_err(|_| StatusCode::BAD_REQUEST)?;
         let output = match prompt["role"].as_str() {
             Some("plan") => {
@@ -71,6 +74,46 @@ async fn echo(
     })))
 }
 
+// Deliberately exercise both rejection paths. The checker must overrule the reviewer.
+fn commander(prompt: &Value) -> Result<Value, StatusCode> {
+    let ctx = &prompt["context"];
+    let previous = ctx["previous"]["check"]["status"].as_str();
+    Ok(match prompt["role"].as_str() {
+        Some("command") if previous.is_none() => json!({
+            "tasks":[
+                {"id":"design","member":"builder","instructions":"Choose an algorithm.","depends_on":[]},
+                {"id":"cases","member":"operator","instructions":"Identify edge cases.","depends_on":[]},
+                {"id":"implement","member":"builder","instructions":"Implement the function.","depends_on":["design","cases"]}
+            ],"final_task":"implement"
+        }),
+        Some("command") => json!({
+            "tasks":[{"id":"repair","member":"operator","instructions":"Correct the failing code.","depends_on":[]}],
+            "final_task":"repair"
+        }),
+        Some("task") if ctx["task"] == "design" => json!({"artifact":"Sum the slice."}),
+        Some("task") if ctx["task"] == "cases" => {
+            json!({"artifact":"Include negative and empty input."})
+        }
+        Some("task") if ctx["final"] == true => {
+            let source = match previous {
+                Some("compile_failed") => "pub fn total(_: &[i32]) -> i32 { 0 }",
+                Some("tests_failed") => {
+                    "pub fn total(values: &[i32]) -> i32 { values.iter().sum() }"
+                }
+                None if ctx["inputs"]["design"].is_string()
+                    && ctx["inputs"]["cases"].is_string() =>
+                {
+                    "pub fn total(values: &[i32]) -> i32 { values.sum() }"
+                }
+                _ => return Err(StatusCode::BAD_REQUEST),
+            };
+            json!({"source":source})
+        }
+        Some("review") => json!({"accept":true,"feedback":"Check compiler and test output."}),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    })
+}
+
 async fn stats(State(calls): State<Shared>) -> Json<Value> {
     let calls = calls.lock().unwrap();
     Json(json!({"calls":calls.ids.len(), "connections":calls.clients.len()}))
@@ -86,6 +129,7 @@ fn main() -> std::io::Result<()> {
             let app = Router::new()
                 .route("/mock", post(echo))
                 .route("/team", post(echo))
+                .route("/commander", post(echo))
                 .route("/stats", get(stats))
                 .with_state(Shared::default());
             axum::serve(

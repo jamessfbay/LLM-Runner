@@ -1,5 +1,8 @@
 //! One trusted profile per state directory. Only goals and references cross the API.
+mod code_check;
 mod db;
+mod graph;
+mod history;
 mod http;
 mod workflow;
 mod writer;
@@ -31,6 +34,11 @@ struct Member {
 struct Profile {
     operation: String,
     planner: Option<Member>,
+    // Omit new options in the original deployment fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commander: Option<graph::Commander>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_check: Option<code_check::Check>,
     workers: Vec<Member>,
     reviewer: Option<Member>,
     output_schema: Value,
@@ -52,7 +60,7 @@ struct Goal {
     memory_from: Option<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Progress {
     round: u32,
     calls: u32,
@@ -60,18 +68,26 @@ struct Progress {
     unmetered: u32,
     cost_microusd: u64,
     plan: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifacts: Option<std::collections::BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<history::History>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_review: Option<workflow::ReviewState>,
     best: Option<Candidate>,
     feedback: Value,
     reason: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Candidate {
     member: String,
     round: u32,
     output: Value,
     failed: Vec<String>,
     schema_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<code_check::Report>,
 }
 
 pub(crate) struct Team {
@@ -137,9 +153,23 @@ impl Team {
                 profile.max_cost_microusd.is_none() || m.cost_microusd.is_some(),
                 "missing per-call rate"
             );
+            if let Some(Backend::RunnerPool { workers }) = &m.backend {
+                crate::backend::pool::validate_workers(workers)?;
+            }
             if let Some(Backend::Workspace { image, .. }) = &mut m.backend {
                 *image = verifier::image_id(image, true)?;
             }
+        }
+        if let Some(commander) = &profile.commander {
+            ensure!(
+                profile.planner.is_some()
+                    && (1..=32).contains(&commander.max_tasks)
+                    && commander.history_window <= 64,
+                "commander requires a planner, max_tasks in 1..=32 and history_window in 0..=64"
+            );
+        }
+        if let Some(check) = &mut profile.code_check {
+            check.prepare()?;
         }
         let fingerprint = sha(serde_json::to_vec(&("team/v1", &engine.config, &profile))?);
         let schema = jsonschema::validator_for(&profile.output_schema)?;

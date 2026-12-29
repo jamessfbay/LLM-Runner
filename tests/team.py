@@ -13,7 +13,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-from runner import config_for
+from runner import config_for, service as remote_service
 
 BIN = "target/release/llm-runner"
 CTL = "target/release/teamctl"
@@ -29,15 +29,46 @@ class Gateway(BaseHTTPRequestHandler):
         args = json.loads(env["request"]["prompt"])
         goal, agent = args["goal"], env["agent"]
         self.server.calls.append((agent, args, env["model"]))
-        if agent == "plan":
+        if goal == "lost":
+            self.send_error(503)
+            return
+        if args["role"] == "command":
+            node = lambda name, who, deps: dict(id=name, member=who, instructions=name, depends_on=deps)
+            tasks = [node("merge", "b", ["left", "right"]), node("left", "a", []), node("right", "a", [])]
+            if goal == "cycle" and args["round"] == 1:
+                tasks[1]["depends_on"] = ["merge"]
+            if goal.startswith("history"):
+                tasks = [node("merge", "$auto", [])]
+            output = dict(tasks=tasks, final_task="merge")
+            if goal == "history-recall":
+                output["memory_id"] = "win"
+            if goal == "history-denied":
+                output["memory_id"] = "loss"
+        elif args["role"] == "task":
+            ctx = args["context"]
+            if ctx["final"]:
+                if goal == "restart":
+                    self.server.started.set()
+                    self.server.release.wait(6)
+                output = {"title": "bad" if goal == "history-loss" else "ok"}
+            elif goal == "bad-artifact":
+                output = {"artifact": " "}
+            else:
+                if goal == "join":
+                    self.server.barrier.wait(timeout=3)
+                output = {"artifact": ctx["task"] + " result"}
+        elif agent == "plan":
             output = {"a": "first", "b": "second"}
         elif agent == "audit":
+            if goal == "pause-review":
+                self.server.started.set()
+                self.server.release.wait(6)
             output = dict(accept=goal != "veto", feedback="fix title")
         else:
             if goal == "pause":
                 self.server.started.set()
                 self.server.release.wait(6)
-            passed = agent == "b" and (args["round"] == 2 or goal != "iterate")
+            passed = agent in ("b", "small", "large") and (args["round"] == 2 or goal != "iterate")
             output = {"title": "ok" if passed else "bad"}
             if goal == "bad-schema":
                 output["extra"] = "invalid"
@@ -197,6 +228,114 @@ class Teams(unittest.TestCase):
             self.assertIn("blocked", events)
             self.assertIn("exhausted", self.api("/second/events"))
             self.assertEqual([a for a, args, _ in self.gateway.calls if args["goal"] == "pause"], ["plan", "a"])
+
+    def test_dag_fan_in_same_member_and_replanning(self):
+        self.profile.update(commander=dict(max_tasks=4), max_tokens=100)
+        self.gateway.barrier = threading.Barrier(2)
+        with self.service():
+            for goal in ("join", "cycle"):
+                self.api(data=dict(id=goal, goal=goal), expected=202)
+                events = self.api(f"/{goal}/events")
+                self.assertIn('"stage":"completed"', events)
+                self.assertIn("succeeded", events)
+                calls = [args for _, args, _ in self.gateway.calls if args["goal"] == goal]
+                self.assertEqual(len(calls), 5 if goal == "join" else 6)
+                if goal == "cycle":
+                    self.assertEqual(calls[1]["context"]["feedback"]["feedback"], "cyclic dependency")
+                self.assertEqual(calls[-2]["context"]["inputs"], {"left": "left result", "right": "right result"})
+                self.assertTrue(all(c["context"]["inputs"] == {} for c in calls[-4:-2]))
+
+    def test_graph_blocks_invalid_artifact_and_preflights_whole_budget(self):
+        self.profile.update(commander=dict(max_tasks=4), max_tokens=100, max_calls=5)
+        with self.service():
+            self.api(data=dict(id="bad", goal="bad-artifact"), expected=202)
+            events = self.api("/bad/events")
+            self.assertIn("invalid or oversized artifact", events)
+            self.assertIn("budget_exhausted", events)
+            self.assertEqual([args["role"] for _, args, _ in self.gateway.calls],
+                             ["command", "task", "task", "command"])
+
+    def test_graph_recovers_checkpoint_without_reissuing_uncertain_final(self):
+        self.profile.update(commander=dict(max_tasks=4))
+        with self.service() as child:
+            self.api(data=dict(id="r", goal="restart"), expected=202)
+            self.assertTrue(self.gateway.started.wait(5))
+            progress = self.api("/r")["progress"]
+            self.assertEqual((progress["round"], progress["calls"]), (1, 3))
+            self.assertEqual(progress["artifacts"], {"left": "left result", "right": "right result"})
+            child.kill()
+            child.wait(3)
+        with self.service():
+            self.assertIn("blocked", self.api("/r/events"))
+            p = self.api("/r")["progress"]
+            self.assertEqual((p["round"], p["calls"], len(self.gateway.calls)), (1, 4, 4))
+
+    def test_history_routing_and_memory_allowlist(self):
+        self.profile.update(commander=dict(max_tasks=3, history_window=5), max_rounds=1)
+        with self.service():
+            for job, goal, status in [("loss", "history-loss", "exhausted"), ("win", "history-win", "succeeded")]:
+                self.api(data=dict(id=job, goal=goal), expected=202)
+                self.assertIn(status, self.api(f"/{job}/events"))
+        with self.service():
+            self.api(data=dict(id="reuse", goal="history-recall"), expected=202)
+            self.assertIn("succeeded", self.api("/reuse/events"))
+            actions = [(agent, args["context"]) for agent, args, _ in self.gateway.calls if args["role"] == "task"]
+            self.assertEqual([a for a, _ in actions], ["a", "b", "b"])
+            self.assertEqual(actions[-1][1]["recalled"], {"title": "ok"})
+            self.api(data=dict(id="denied", goal="history-denied"), expected=202)
+            self.assertIn("memory outside approved history", self.api("/denied/events"))
+            self.assertEqual(self.gateway.calls[-1][1]["role"], "command")
+
+    def test_runner_pool_prefers_capacity_and_never_retries_uncertain_result(self):
+        @contextmanager
+        def remote(name, capacity):
+            root = self.root / name
+            root.mkdir()
+            cfg, key = config_for(root, f"http://127.0.0.1:{self.gateway.server_port}/mock")
+            cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), agent=name, model="model-b")))
+            with remote_service(BIN, cfg, key, capacity, store="wal") as port:
+                yield dict(origin=f"http://127.0.0.1:{port}", bearer_file=str(key), agent=name, revision="1")
+
+        with remote("small", 1) as small:
+            with remote("large", 3) as large:
+                self.profile.update(planner=None, reviewer=None, workers=[
+                    dict(member("b"), backend=dict(type="runner_pool", workers=[small, large]))])
+                with self.service():
+                    self.api(data=dict(id="one", goal="remote"), expected=202)
+                    self.assertIn("succeeded", self.api("/one/events"))
+                    self.api(data=dict(id="two", goal="lost"), expected=202)
+                    self.assertIn("blocked", self.api("/two/events"))
+                    self.assertEqual([a for a, _, _ in self.gateway.calls], ["large", "large"])
+            with self.service():
+                self.api(data=dict(id="three", goal="fallback"), expected=202)
+                self.assertIn("succeeded", self.api("/three/events"))
+                self.assertEqual(self.gateway.calls[-1][0], "small")
+
+    def test_verified_checkpoint_prevents_regrading_an_interrupted_review(self):
+        self.profile.update(code_check=dict(image="debian:bookworm-slim", command="cat",
+                                            source_pointer="/title", expected_stdout="ok", timeout_seconds=10))
+        with self.service() as child:
+            self.api(data=dict(id="r", goal="pause-review"), expected=202)
+            self.assertTrue(self.gateway.started.wait(8))
+            p = self.api("/r")["progress"]
+            self.assertEqual(p["best"]["check"]["status"], "passed")
+            self.assertIn("pending_review", p)
+            child.kill()
+            child.wait(3)
+        with self.service():
+            events = self.api("/r/events")
+            self.assertEqual(events.count('"stage":"verified"'), 1)
+            self.assertIn("blocked", events)
+            self.assertEqual(len(self.gateway.calls), 4)
+
+    def test_exit_zero_with_wrong_output_cannot_win(self):
+        self.profile.update(max_rounds=1, code_check=dict(image="debian:bookworm-slim", command="cat",
+                            source_pointer="/title", expected_stdout="expected", timeout_seconds=10))
+        with self.service():
+            self.api(data=dict(id="wrong", goal="test"), expected=202)
+            events = self.api("/wrong/events")
+            self.assertIn("code:wrong_output", events)
+            self.assertIn("exhausted", events)
 
     def test_writable_ephemeral_workspace(self):
         script = r'''set -eu

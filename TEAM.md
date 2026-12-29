@@ -4,6 +4,10 @@ A deployment owns a team profile. Callers supply an ID, a goal and optionally
 one previous successful job. The profile fixes roles, models, allowed backends,
 checks and limits. No desktop session is required.
 
+The default mode races complete proposals. The optional [Commander mode](COMMANDER.md)
+assigns dependent subtasks, supports history-based routing and can run automated
+code checks. Both use the same commands and job endpoints.
+
 ## Try it
 
 Run in the repository root with Rust and Python 3.
@@ -88,7 +92,7 @@ reserves the `team:` request ID prefix for internal calls.
 
 ## Policy and execution
 
-- The optional planner runs once and returns assignments keyed by worker name.
+- In race mode the optional planner runs once and returns assignments keyed by worker name.
   Each worker generates a **complete candidate**. Workers run concurrently
   under the shared slot limit. Every wave drains before selection.
 - The runner prefers valid JSON Schema, then fewer failed [native rules](bench/quality/README.md),
@@ -101,8 +105,9 @@ reserves the `team:` request ID prefix for internal calls.
   acceptance and enables memory reuse. It never executes the proposal.
 - Each member can override `model` and `backend`. To distribute execution,
   set member-specific HTTPS gateway endpoints and private bearer files using
-  the [existing envelope](README.md). This is static dispatch from one scheduler.
-  There is no worker discovery, cluster failover or distributed queue.
+  the [existing envelope](README.md). Use [runner_pool](COMMANDER.md#worker-pools)
+  for capacity-based dispatch to a configured set of Runner services.
+  There is one scheduler and one local queue.
 - A member can instead use `{"type":"workspace","image":"local-agent:1","args":[]}`.
   Install the trusted image locally first. Runner resolves its image ID at
   startup, rejects image-declared volumes and disables pulling. The image
@@ -137,9 +142,11 @@ On restart, unfinished work is requeued. Completed rounds are checkpointed.
 A partial round reuses stable request IDs and returned receipts. A pending
 receipt blocks automatic re-dispatch. Investigate the gateway and the request
 ID `team:{id}:{round}:{plan|work|review}:{member}` before submitting a fresh job.
+Commander plans use `command` as the stage. Graph calls use
+`team:{id}:{round}:task:{member}:{node}` instead.
 `blocked` also covers missing usage, oversized responses or an invalid planning
 or review reply. `exhausted` means the round limit was reached. `budget_exhausted`
 means the next wave did not fit. `budget_exceeded` signals actual token overrun.
 
-Run `python3 tests/team.py -v` after building. The workspace test requires
+Run `python3 tests/team.py -v` after building. The container tests require
 Docker with `debian:bookworm-slim` already present.

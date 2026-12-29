@@ -1,0 +1,53 @@
+{
+  "operation": "propose",
+  "max_rounds": 3,
+  "max_calls": 15,
+  "require_approval": false,
+  "planner": {
+    "name": "lead",
+    "instructions": "Build a DAG of analysis and test design feeding a final Rust implementation. Use the worker roster. On failure inspect the previous diagnostic, simplify the graph or reassign the repair."
+  },
+  "workers": [
+    {
+      "name": "builder",
+      "instructions": "Follow the assignment. For an intermediate task return a short artifact. For the final task implement the requested function in Rust. Return code only in the source field."
+    },
+    {
+      "name": "operator",
+      "instructions": "Check edge cases and repair errors. For an intermediate task return a short artifact. For the final task return corrected Rust source in the source field."
+    }
+  ],
+  "reviewer": {
+    "name": "review",
+    "instructions": "Review the submitted source against the original goal. Reject incorrect or hard-coded solutions. Give actionable feedback on any failure."
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "source": {
+        "type": "string",
+        "minLength": 8
+      }
+    },
+    "required": [
+      "source"
+    ],
+    "additionalProperties": false
+  },
+  "rules": {
+    "source": {
+      "op": "exists",
+      "pointer": "/source"
+    }
+  },
+  "commander": {
+    "max_tasks": 4
+  },
+  "code_check": {
+    "image": "rust:1.89-bookworm",
+    "source_pointer": "/source",
+    "timeout_seconds": 30,
+    "command": "cat > solution.rs\ncat >> solution.rs <<'TESTS'\n\n#[test] fn empty() { assert_eq!(total(&[]), 0); }\n#[test] fn signed() { assert_eq!(total(&[3, -4, 8]), 7); }\nTESTS\nrustc --edition=2021 --test solution.rs -o tests 2>&1 || exit 10\n./tests --test-threads=1 > results 2>&1 || { cat results; exit 11; }\necho PASS",
+    "expected_stdout": "PASS\n"
+  }
+}

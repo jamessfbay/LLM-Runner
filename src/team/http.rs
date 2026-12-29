@@ -61,7 +61,14 @@ async fn submit(State(team): State<Arc<Team>>, request: Request) -> HttpResult {
     let id = goal.id.clone();
     use db::Submit::*;
     let result = blocking(move || {
-        let result = team.queue.submit(&goal, &team.fingerprint)?;
+        let result = team.queue.submit(
+            &goal,
+            &team.fingerprint,
+            team.profile
+                .commander
+                .as_ref()
+                .map_or(0, |c| c.history_window),
+        )?;
         if matches!(result, Accepted) {
             team.wake();
         }

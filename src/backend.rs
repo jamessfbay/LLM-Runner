@@ -1,3 +1,4 @@
+pub(crate) mod pool;
 use super::*;
 use reqwest::{redirect, Client, Url};
 use std::{
@@ -12,6 +13,9 @@ use std::{
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Backend {
+    RunnerPool {
+        workers: Vec<pool::Worker>,
+    },
     Workspace {
         image: String,
         #[serde(default)]
@@ -71,12 +75,7 @@ fn gateway() -> Result<&'static Client> {
         .map_err(|_| anyhow::anyhow!("gateway unavailable"))
 }
 
-async fn post(
-    endpoint: &str,
-    bearer_file: Option<&PathBuf>,
-    payload: &Payload<'_>,
-    budget: Duration,
-) -> Result<Vec<u8>> {
+fn endpoint_url(endpoint: &str) -> Result<Url> {
     let url = Url::parse(endpoint)?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
     ensure!(
@@ -87,30 +86,21 @@ async fn post(
             && (url.scheme() == "https" || (local && url.scheme() == "http")),
         "expected HTTPS or loopback gateway"
     );
-    let mut req = gateway()?
-        .post(url)
-        .timeout(budget)
-        .header("Idempotency-Key", payload.binding)
-        .json(payload);
-    if let Some(path) = bearer_file {
-        let m = fs::symlink_metadata(path)?;
-        ensure!(
-            path.is_absolute() && m.is_file() && m.permissions().mode() & 0o077 == 0,
-            "private token file required"
-        );
-        let token = fs::read_to_string(path)?;
-        ensure!(!token.trim().is_empty(), "missing gateway credential");
-        req = req.bearer_auth(token.trim());
-    }
-    let mut response = req
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("agent gateway connection failed"))?;
+    Ok(url)
+}
+
+fn credential(path: &PathBuf) -> Result<String> {
+    let m = fs::symlink_metadata(path)?;
     ensure!(
-        response.status().is_success(),
-        "agent gateway returned {}",
-        response.status()
+        path.is_absolute() && m.is_file() && m.permissions().mode() & 0o077 == 0,
+        "private token file required"
     );
+    let token = fs::read_to_string(path)?;
+    ensure!(!token.trim().is_empty(), "missing gateway credential");
+    Ok(token.trim().to_owned())
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -120,6 +110,33 @@ async fn post(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+async fn post(
+    endpoint: &str,
+    bearer_file: Option<&PathBuf>,
+    payload: &Payload<'_>,
+    budget: Duration,
+) -> Result<Vec<u8>> {
+    let url = endpoint_url(endpoint)?;
+    let mut req = gateway()?
+        .post(url)
+        .timeout(budget)
+        .header("Idempotency-Key", payload.binding)
+        .json(payload);
+    if let Some(path) = bearer_file {
+        req = req.bearer_auth(credential(path)?);
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("agent gateway connection failed"))?;
+    ensure!(
+        response.status().is_success(),
+        "agent gateway returned {}",
+        response.status()
+    );
+    read_body(response).await
 }
 
 impl Backend {
@@ -140,38 +157,23 @@ impl Backend {
             timeout_seconds: budget.as_secs(),
         };
         let raw = match self {
+            Self::RunnerPool { workers } => {
+                return tokio::runtime::Handle::try_current()?
+                    .block_on(pool::dispatch(workers, r, c, binding, budget));
+            }
             Self::Workspace { image, args } => {
                 payload.mode = "ephemeral_workspace";
                 let name = format!("runner-{}-{}", std::process::id(), &binding[..24]);
-                let mut cmd = Command::new("docker");
-                cmd.args([
-                    "run",
-                    "--pull=never",
-                    "--rm",
-                    "--name",
+                let (status, raw) = container(
                     &name,
-                    "-i",
-                    "--network=none",
-                    "--read-only",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
-                    "--user=65534:65534",
-                    "--pids-limit=64",
-                    "--memory=512m",
-                    "--cpus=1",
-                    "--tmpfs=/workspace:rw,nosuid,nodev,size=64m,mode=0700,uid=65534,gid=65534",
-                    "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
-                    "--workdir=/workspace",
                     image,
-                ])
-                .args(args);
-                let result = execute(&mut cmd, &serde_json::to_vec(&payload)?, budget);
-                if result.is_err() {
-                    let mut cleanup = Command::new("docker");
-                    cleanup.args(["rm", "-f", &name]);
-                    let _ = execute(&mut cleanup, &[], Duration::from_secs(5));
-                }
-                result?
+                    None,
+                    args,
+                    &serde_json::to_vec(&payload)?,
+                    budget,
+                )?;
+                ensure!(status.success(), "workspace process failed");
+                raw
             }
             Self::Http {
                 endpoint,
@@ -208,6 +210,51 @@ impl Backend {
     }
 }
 
+// The image and argv are deployment data. The model's content enters only via stdin.
+pub(crate) fn container(
+    name: &str,
+    image: &str,
+    entrypoint: Option<&str>,
+    args: &[String],
+    input: &[u8],
+    budget: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "run",
+        "--pull=never",
+        "--rm",
+        "--name",
+        name,
+        "-i",
+        "--network=none",
+        "--read-only",
+        "--log-driver=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user=65534:65534",
+        "--pids-limit=64",
+        "--memory=512m",
+        "--cpus=1",
+        "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
+        "--workdir=/workspace",
+    ]);
+    if let Some(program) = entrypoint {
+        cmd.arg("--entrypoint").arg(program);
+        cmd.arg("--tmpfs=/workspace:rw,exec,nosuid,nodev,size=64m,mode=0700,uid=65534,gid=65534");
+    } else {
+        cmd.arg("--tmpfs=/workspace:rw,nosuid,nodev,size=64m,mode=0700,uid=65534,gid=65534");
+    }
+    cmd.arg(image).args(args);
+    let result = execute_status(&mut cmd, input, budget);
+    if result.is_err() {
+        let mut cleanup = Command::new("docker");
+        cleanup.args(["rm", "-f", name]);
+        let _ = execute(&mut cleanup, &[], Duration::from_secs(5));
+    }
+    result
+}
+
 fn isolated(binary: &std::path::Path, dir: &std::path::Path) -> Result<Command> {
     ensure!(binary.is_absolute(), "absolute backend binary required");
     let mut cmd = Command::new(binary);
@@ -220,6 +267,16 @@ fn isolated(binary: &std::path::Path, dir: &std::path::Path) -> Result<Command> 
 
 // Adapted from CTOLoopRust process::run. Files avoid deadlocks on verbose CLIs.
 pub(super) fn execute(cmd: &mut Command, input: &[u8], budget: Duration) -> Result<Vec<u8>> {
+    let (status, stdout) = execute_status(cmd, input, budget)?;
+    ensure!(status.success(), "agent process failed");
+    Ok(stdout)
+}
+
+fn execute_status(
+    cmd: &mut Command,
+    input: &[u8],
+    budget: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut stdin = tempfile::tempfile()?;
     stdin.write_all(input)?;
     stdin.rewind()?;
@@ -232,10 +289,9 @@ pub(super) fn execute(cmd: &mut Command, input: &[u8], budget: Duration) -> Resu
         .spawn()?;
     let started = Instant::now();
     let mut poll = Duration::from_micros(250);
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "agent process failed");
-            break;
+            break status;
         }
         if started.elapsed() >= budget || stdout.metadata()?.len() > LIMIT {
             // SAFETY: the still-unreaped child owns this process group.
@@ -247,9 +303,9 @@ pub(super) fn execute(cmd: &mut Command, input: &[u8], budget: Duration) -> Resu
         }
         std::thread::sleep(poll.min(budget.saturating_sub(started.elapsed())));
         poll = (poll * 2).min(Duration::from_millis(10));
-    }
+    };
     stdout.rewind()?;
-    bounded(stdout)
+    Ok((status, bounded(stdout)?))
 }
 
 fn codex(

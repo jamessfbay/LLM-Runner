@@ -83,7 +83,7 @@ impl Queue {
         self.db.lock().unwrap()
     }
 
-    pub fn submit(&self, goal: &Goal, profile: &str) -> Result<Submit> {
+    pub fn submit(&self, goal: &Goal, profile: &str, history_window: u16) -> Result<Submit> {
         let encoded = serde_json::to_string(goal)?;
         let profile = profile.to_owned();
         let id = goal.id.clone();
@@ -116,14 +116,15 @@ impl Queue {
             if count >= u32::from(limit) {
                 return Ok(Submit::Full);
             }
+            let progress = Progress {
+                history: (history_window > 0)
+                    .then(|| history::History::snapshot(tx, history_window))
+                    .transpose()?,
+                ..Progress::default()
+            };
             tx.execute(
                 "INSERT INTO jobs(id,profile,goal,status,progress) VALUES (?1,?2,?3,'queued',?4)",
-                params![
-                    id,
-                    profile,
-                    encoded,
-                    serde_json::to_string(&Progress::default())?
-                ],
+                params![id, profile, encoded, serde_json::to_string(&progress)?],
             )?;
             record(tx, &id, "queued", json!({}))?;
             Ok(Submit::Accepted)

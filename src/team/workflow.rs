@@ -2,21 +2,36 @@ use super::*;
 use crate::{execute, Request, VERSION};
 use tokio::task::{spawn_blocking, JoinSet};
 
-struct Round {
-    goal: Goal,
-    memory: Value,
-    progress: Progress,
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ReviewState {
     scores: Vec<Value>,
+    final_ms: Option<u64>,
 }
 
-enum Batch {
-    Complete(Vec<Value>),
+pub(super) struct Round {
+    pub(super) goal: Goal,
+    pub(super) memory: Value,
+    pub(super) progress: Progress,
+    pub(super) scores: Vec<Value>,
+    pub(super) final_ms: Option<u64>,
+}
+
+pub(super) struct Call<'a> {
+    pub member: &'a Member,
+    pub node: Option<&'a str>,
+    pub context: Value,
+}
+
+pub(super) type Candidates = Vec<(String, Value)>;
+
+pub(super) enum Batch<T = Vec<Value>> {
+    Complete(T),
     Stop(&'static str),
 }
 
 impl Progress {
     // Reserve the entire parallel wave. Never silently drop an expensive member.
-    fn reserve(&mut self, profile: &Profile, members: &[Member]) -> bool {
+    pub(super) fn reserve(&mut self, profile: &Profile, members: &[&Member]) -> bool {
         let n = members.len() as u32;
         let Some(cost) = members.iter().try_fold(self.cost_microusd, |c, m| {
             c.checked_add(m.cost_microusd.unwrap_or(0))
@@ -45,7 +60,7 @@ impl Progress {
 }
 
 impl Team {
-    async fn batch(
+    pub(super) async fn batch(
         self: &Arc<Self>,
         round: &mut Round,
         stage: &'static str,
@@ -53,12 +68,39 @@ impl Team {
         schema: Value,
         context: Value,
     ) -> Result<Batch> {
-        if !round.progress.reserve(&self.profile, members) {
+        let calls = members
+            .iter()
+            .map(|member| Call {
+                member,
+                node: None,
+                context: context.clone(),
+            })
+            .collect();
+        self.wave(round, stage, calls, schema).await
+    }
+
+    pub(super) async fn wave(
+        self: &Arc<Self>,
+        round: &mut Round,
+        stage: &'static str,
+        calls: Vec<Call<'_>>,
+        schema: Value,
+    ) -> Result<Batch> {
+        let members: Vec<_> = calls.iter().map(|call| call.member).collect();
+        if !round.progress.reserve(&self.profile, &members) {
             round.progress.reason = Some(format!("{stage}: reservation denied"));
             return Ok(Batch::Stop("budget_exhausted"));
         }
         let mut tasks = JoinSet::new();
-        for (i, m) in members.iter().enumerate() {
+        for (
+            i,
+            Call {
+                member: m,
+                node,
+                context,
+            },
+        ) in calls.into_iter().enumerate()
+        {
             let permit = self.engine.slots.clone().acquire_owned().await?;
             let team = self.clone();
             let id = round.goal.id.clone();
@@ -73,10 +115,15 @@ impl Team {
             let prompt = json!({"role":stage,"member":m.name,"instructions":m.instructions,"goal":round.goal.goal,
                 "round":round.progress.round,"memory":round.memory,"context":context,
                 "token_limit":self.profile.tokens_per_call});
+            let mut request_id = format!("team:{id}:{}:{stage}:{}", round.progress.round, m.name);
+            if let Some(node) = node {
+                request_id.push(':');
+                request_id.push_str(node);
+            }
             let request = Request {
                 protocol: VERSION.into(),
                 scope: config.scope.clone(),
-                request_id: format!("team:{id}:{}:{stage}:{}", round.progress.round, m.name),
+                request_id,
                 operation: self.profile.operation.clone(),
                 timeout_seconds: config.timeout_seconds,
                 prompt: serde_json::to_string(&prompt)?,
@@ -126,7 +173,7 @@ impl Team {
         })
     }
 
-    async fn step(self: &Arc<Self>, r: &mut Round) -> Result<&'static str> {
+    async fn race(self: &Arc<Self>, r: &mut Round) -> Result<Batch<Candidates>> {
         let p = &self.profile;
         if r.progress.round == 1 {
             if let Some(planner) = &p.planner {
@@ -146,7 +193,7 @@ impl Team {
                     )
                     .await?
                 {
-                    Batch::Stop(status) => return Ok(status),
+                    Batch::Stop(status) => return Ok(Batch::Stop(status)),
                     Batch::Complete(mut values) => values.remove(0),
                 };
                 ensure!(
@@ -163,11 +210,35 @@ impl Team {
             .batch(r, "work", &p.workers, p.output_schema.clone(), context)
             .await?
         {
-            Batch::Stop(status) => return Ok(status),
+            Batch::Stop(status) => return Ok(Batch::Stop(status)),
             Batch::Complete(values) => values,
         };
+        Ok(Batch::Complete(
+            p.workers
+                .iter()
+                .zip(outputs)
+                .map(|(m, o)| (m.name.clone(), o))
+                .collect(),
+        ))
+    }
+
+    async fn step(self: &Arc<Self>, r: &mut Round) -> Result<&'static str> {
+        let p = &self.profile;
+        if let Some(saved) = r.progress.pending_review.take() {
+            r.scores = saved.scores;
+            r.final_ms = saved.final_ms;
+            return self.finish(r).await;
+        }
+        let batch = match &p.commander {
+            Some(commander) => self.graph_round(r, commander).await?,
+            None => self.race(r).await?,
+        };
+        let outputs = match batch {
+            Batch::Stop(status) => return Ok(status),
+            Batch::Complete(outputs) => outputs,
+        };
         let mut candidates = Vec::new();
-        for (member, output) in p.workers.iter().zip(outputs) {
+        for (member, output) in outputs {
             let schema_valid = self.schema.is_valid(&output);
             let failed: Vec<_> = self
                 .rules
@@ -175,15 +246,27 @@ impl Team {
                 .into_iter()
                 .filter_map(|(name, score)| (score < 1.).then_some(name))
                 .collect();
-            r.scores
-                .push(json!({"member":member.name,"schema_valid":schema_valid,"failed":failed}));
             candidates.push(Candidate {
-                member: member.name.clone(),
+                member,
                 round: r.progress.round,
                 output,
                 failed,
                 schema_valid,
+                check: None,
             });
+        }
+        if p.code_check.is_some()
+            && self
+                .check_candidates(&r.goal.id, &mut candidates)
+                .await
+                .is_err()
+        {
+            r.progress.reason = Some("code check unavailable or interrupted".into());
+            return Ok("blocked");
+        }
+        for c in &candidates {
+            r.scores
+                .push(json!({"member":c.member,"schema_valid":c.schema_valid,"failed":c.failed}));
         }
         let rank = |c: &Candidate| (!c.schema_valid, c.failed.len());
         let winner = candidates.into_iter().min_by_key(rank).unwrap();
@@ -194,6 +277,40 @@ impl Team {
         {
             r.progress.best = Some(winner);
         }
+        if p.code_check.is_some() && p.reviewer.is_some() {
+            // Diagnostics can contain timing-dependent text. Freeze the exact review input
+            // before binding a reviewer receipt, even after the grader process is gone.
+            r.progress.artifacts = None;
+            r.progress.pending_review = Some(ReviewState {
+                scores: r.scores.clone(),
+                final_ms: r.final_ms,
+            });
+            self.save_stage(
+                r,
+                json!({"stage":"verified","round":r.progress.round,
+                "calls":r.progress.calls,"scores":r.scores}),
+            )
+            .await?;
+            r.progress.pending_review = None;
+        }
+        self.finish(r).await
+    }
+
+    pub(super) async fn save_stage(self: &Arc<Self>, r: &Round, detail: Value) -> Result<()> {
+        let team = self.clone();
+        let id = r.goal.id.clone();
+        let progress = r.progress.clone();
+        let active = spawn_blocking(move || {
+            team.queue
+                .transition(&id, "running", "running", Some(&progress), detail)
+        })
+        .await??;
+        ensure!(active, "job cancelled");
+        Ok(())
+    }
+
+    async fn finish(self: &Arc<Self>, r: &mut Round) -> Result<&'static str> {
+        let p = &self.profile;
         let best = r.progress.best.as_ref().unwrap();
         let mut passed =
             best.schema_valid && best.failed.is_empty() && best.round == r.progress.round;
@@ -242,15 +359,21 @@ impl Team {
             memory,
             progress,
             scores: Vec::new(),
+            final_ms: None,
         };
         loop {
-            r.progress.round += 1;
+            if r.progress.artifacts.is_none() && r.progress.pending_review.is_none() {
+                r.progress.round += 1;
+            }
+            r.progress.reason = None;
             r.scores.clear();
+            r.final_ms = None;
             let status = self.step(&mut r).await.unwrap_or_else(|_| {
                 r.progress.reason =
                     Some("invalid planning or review response, or interrupted stage".into());
                 "blocked"
             });
+            r.progress.artifacts = None;
             let team = self.clone();
             let (next, changed) = spawn_blocking(move || -> Result<_> {
                 let progress = &r.progress;
@@ -258,7 +381,7 @@ impl Team {
                     "round":progress.round, "calls":progress.calls, "tokens":progress.tokens,
                     "unmetered":progress.unmetered, "cost_microusd":progress.cost_microusd,
                     "scores":r.scores, "best":progress.best.as_ref().map(|c|&c.member),
-                    "reason":progress.reason
+                    "reason":progress.reason, "final_ms":if r.scores.is_empty(){None}else{r.final_ms}
                 });
                 let changed =
                     team.queue

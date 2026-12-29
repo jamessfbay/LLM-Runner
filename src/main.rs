@@ -241,8 +241,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config: Config = serde_json::from_slice(&bounded(File::open(cli.config)?)?)?;
     ensure!(
-        !matches!(config.backend, backend::Backend::Workspace { .. }),
-        "workspace backends require a team profile"
+        !matches!(
+            config.backend,
+            backend::Backend::Workspace { .. } | backend::Backend::RunnerPool { .. }
+        ),
+        "workspace and runner_pool backends require a team profile"
     );
     let writer = storage::Store::open(&config.state, cli.store, cli.sync)?;
     let capacity = usize::from(cli.max_in_flight);
