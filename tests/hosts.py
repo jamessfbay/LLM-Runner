@@ -1,0 +1,102 @@
+"""Isolated cross-repo smoke test. No model, GitHub or third-party API calls."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = ROOT / "LLM-Runner/target/debug/llm-runner"
+CTO = ROOT / "CTOLoopRust/target/debug/ctoloop"
+
+
+class Platform(BaseHTTPRequestHandler):
+    calls = []
+
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert self.headers["Idempotency-Key"] == msg["binding"]
+        assert msg["mode"] == "read_only"
+        task = msg["request"]["operation"]
+        self.calls.append(task)
+        if task == "review":
+            result = {"verdict": "comment", "summary": "local-review", "findings": []}
+        else:
+            result = {"proposals": [dict(id="wait", rationale="No change", expected_effect="Wait",
+                                         preconditions=[], stop_conditions=[], actions=[], evidence_refs=["doc:1"])]}
+        body = json.dumps({"protocol": "llm-runner/v1", "binding": msg["binding"],
+                           "status": "returned", "reply": {"output": result, "usage_tokens": 15}})
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+def exercise(tmp, url):
+    def profile(name, scope, task):
+        config = tmp / (name + ".json")
+        config.write_text(json.dumps(dict(scope=scope, agent=name, revision="1", model="test",
+                                          operations=[task], timeout_seconds=10, state=str(tmp / name),
+                                          backend=dict(type="http", endpoint=url))))
+        return str(config)
+
+    plan = profile("planning", ["nox", "local", "default"], "propose")
+    script = """
+    const { runnerPlanner } = require('./src/lib/runtimeV2/runnerAdapter.ts');
+    const { exampleGoal } = require('./src/modules/decisionRuntime/adapters.ts');
+    const assert = require('node:assert/strict');
+    const goal = exampleGoal('project');
+    const context = {facts:{}, evidence_refs:['doc:1'], unknowns:[]};
+    const turn = {signal:new AbortController().signal, idempotency_key:'test'};
+    const run = () => runnerPlanner().invoke({goal,context},turn);
+    (async () => {
+      assert.equal((await run())[0].id,'wait');
+      assert.equal((await run())[0].id,'wait');
+      goal.objective = 'changed';
+      await assert.rejects(run);
+      goal.tenant.workspace_id = 'other';
+      await assert.rejects(run);
+    })().catch(err => {console.error(err); process.exitCode = 1});
+    """
+    subprocess.run(["node", "--conditions=react-server", "--import", "tsx", "-e", script], cwd=ROOT / "NOX", check=True,
+                   env=dict(os.environ, NOX_RUNNER_BIN=str(BIN), NOX_RUNNER_CONFIG=plan,
+                            NOX_RUNNER_STATE=str(tmp / "planning"), NOX_RUNNER_NETWORK="1"))
+    assert Platform.calls == ["propose"]
+    review = profile("reviewer", ["ctoloop", "example/repair"], "review")
+    gh = tmp / "fixture-gh"
+    gh.write_text("#!/bin/sh\necho '{}'\n")
+    gh.chmod(0o700)
+    (tmp / "repo").mkdir()
+    config = tmp / "host.toml"
+    config.write_text(f"""
+[github]
+gh_executable = "{gh}"
+[codex]
+model = "test"
+executable = "/not/an/installed/codex"
+[codex.read_only_runner]
+binary = "{BIN}"
+config = "{review}"
+repository = "example/repair"
+[[repositories]]
+repository = "example/repair"
+path = "repo"
+worktree_root = "work"
+[[repositories.validation]]
+name = "test"
+argv = ["true"]
+""")
+    out = subprocess.check_output([CTO, "--config", config, "review-pr", "--pr", "1", "--json"], cwd=tmp)
+    assert json.loads(out)["summary"] == "local-review"
+    assert Platform.calls == ["propose", "review"]
+    print("PASS NOX suggestion, duplicate receipt, conflict, scope denial, CTOLoop read-only review")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Platform) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            exercise(Path(tmp).resolve(), f"http://127.0.0.1:{server.server_port}")
+        finally:
+            server.shutdown()

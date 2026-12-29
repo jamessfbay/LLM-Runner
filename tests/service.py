@@ -1,0 +1,94 @@
+"""Integration tests against the release binary. Run from LLM-Runner with Python 3."""
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from runner import Mock, ThreadingHTTPServer, config_for, python_mock, request, service
+
+BIN = Path("target/release/llm-runner")
+
+
+def post(port, key, body):
+    conn = HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        conn.request("POST", "/v1/run", json.dumps(body), {"Authorization": "Bearer " + key})
+        res = conn.getresponse()
+        return res.status, res.getheader("x-runner-replay"), res.read()
+    finally:
+        conn.close()
+
+
+class Service(unittest.TestCase):
+    def test_bound_receipts_and_restarts(self):
+        for store in ("files", "wal"):
+            with self.subTest(store=store), TemporaryDirectory() as root, python_mock() as (gateway, stats):
+                config, key = config_for(Path(root).resolve(), f"http://127.0.0.1:{gateway}/mock")
+                token = key.read_text()
+                body = request(1, "restart")
+                with service(BIN, config, key, 4, store=store) as port:
+                    self.assertEqual(post(port, "wrong", body)[0], 401)
+                    self.assertEqual(post(port, token, dict(body, scope=["other"]))[0], 400)
+                    self.assertEqual(post(port, token, dict(body, prompt="x" * 2097152))[0], 413)
+                    status, replay, original = post(port, token, body)
+                    self.assertEqual((status, replay), (200, "false"))
+                    self.assertEqual(post(port, token, dict(body, prompt="changed"))[0], 409)
+                with service(BIN, config, key, 4, store=store) as port:
+                    self.assertEqual(post(port, token, body), (200, "true", original))
+                other = "wal" if store == "files" else "files"
+                wrong = subprocess.run([BIN, "--config", config, "--store", other],
+                                       input=json.dumps(body).encode(), capture_output=True)
+                self.assertNotEqual(wrong.returncode, 0)
+                self.assertEqual(stats()["calls"], 1)
+
+    def test_two_replicas_and_lost_reply(self):
+        class LostReply(Mock):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                calls.append(1)
+                accepted.set()
+                release.wait(5)
+                self.send_error(502)
+
+        for store in ("files", "wal"):
+            accepted, release, calls = threading.Event(), threading.Event(), []
+            with self.subTest(store=store), TemporaryDirectory() as root, ThreadingHTTPServer(
+                    ("127.0.0.1", 0), LostReply) as gateway:
+                threading.Thread(target=gateway.serve_forever, daemon=True).start()
+                config, key = config_for(Path(root).resolve(), f"http://127.0.0.1:{gateway.server_port}/")
+                body, token = request(1, "race"), key.read_text()
+                try:
+                    with service(BIN, config, key, 1, store=store) as a, service(
+                            BIN, config, key, 1, store=store) as b, ThreadPoolExecutor(1) as pool:
+                        running = pool.submit(post, a, token, body)
+                        try:
+                            self.assertTrue(accepted.wait(3))
+                            self.assertEqual(post(a, token, request(2, "race"))[0], 429)
+                            self.assertEqual(post(b, token, body)[0], 409)
+                        finally:
+                            release.set()
+                        self.assertEqual(running.result()[0], 502)
+                    with service(BIN, config, key, 1, store=store) as port:
+                        self.assertEqual(post(port, token, body)[0], 409)
+                    self.assertEqual(len(calls), 1)
+                finally:
+                    gateway.shutdown()
+
+    def test_unsafe_listener_and_secret(self):
+        with TemporaryDirectory() as root:
+            config, key = config_for(Path(root).resolve(), "http://127.0.0.1:1/")
+            for addr, mode in [("0.0.0.0:0", 0o600), ("127.0.0.1:0", 0o644)]:
+                key.chmod(mode)
+                result = subprocess.run([BIN, "--config", config, "--listen", addr, "--auth-file", key],
+                                        capture_output=True, timeout=3)
+                self.assertNotEqual(result.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

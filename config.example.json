@@ -1,0 +1,14 @@
+{
+  "scope": ["nox", "local", "default"],
+  "agent": "planning",
+  "revision": "1",
+  "model": "replace-with-platform-model",
+  "operations": ["propose"],
+  "timeout_seconds": 90,
+  "state": "/var/lib/runner/nox",
+  "backend": {
+    "type": "http",
+    "endpoint": "https://gateway.example.com/v1/run",
+    "bearer_file": "/etc/runner/planning.token"
+  }
+}
