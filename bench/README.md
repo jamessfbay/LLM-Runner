@@ -1,5 +1,7 @@
 # Local round-trip benchmark
 
+For Docker evaluation timings see the [Harbor comparison](harbor.md).
+
 Measured on macOS on December 29, 2026, with release builds and a Python
 standard-library client. Each trial sent 100 distinct short messages serially.
 The client checked every response against `mock: <input>`. Warm-up, receipt

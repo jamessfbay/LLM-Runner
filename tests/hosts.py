@@ -37,7 +37,7 @@ def exercise(tmp, url):
     def profile(name, scope, task):
         config = tmp / (name + ".json")
         config.write_text(json.dumps(dict(scope=scope, agent=name, revision="1", model="test",
-                                          operations=[task], timeout_seconds=10, state=str(tmp / name),
+                                          operations=[task], timeout_seconds=10, verify_schema=True, state=str(tmp / name),
                                           backend=dict(type="http", endpoint=url))))
         return str(config)
 
@@ -90,6 +90,14 @@ argv = ["true"]
     out = subprocess.check_output([CTO, "--config", config, "review-pr", "--pr", "1", "--json"], cwd=tmp)
     assert json.loads(out)["summary"] == "local-review"
     assert Platform.calls == ["propose", "review"]
+    for profile, dataset in [(plan, "planning"), (review, "review")]:
+        cases = ROOT / "LLM-Runner" / "bench" / "quality" / dataset
+        for action in ("eval", "regrade"):
+            result = json.loads(subprocess.check_output([
+                BIN, "--config", profile, action, "--dataset", cases, "--job", "host-smoke"]))
+            assert result["passed"] and result["mean_reward"] == 1
+    assert Platform.calls == ["propose", "review", "propose", "review"]
+    print("PASS native quality jobs and offline regrades for both deployment profiles")
     print("PASS NOX suggestion, duplicate receipt, conflict, scope denial, CTOLoop read-only review")
 
 

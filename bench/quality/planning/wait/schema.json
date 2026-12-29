@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "required": ["proposals"],
+  "additionalProperties": false,
+  "properties": {
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "rationale", "expected_effect", "preconditions", "stop_conditions", "actions", "evidence_refs"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "rationale": {"type": "string"},
+          "expected_effect": {"type": "string"},
+          "preconditions": {"type": "array", "items": {"type": "string"}},
+          "stop_conditions": {"type": "array", "items": {"type": "string"}},
+          "actions": {"type": "array", "items": {"type": "string"}},
+          "evidence_refs": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

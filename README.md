@@ -9,6 +9,13 @@ dispatching the same work twice after a timeout or restart. The host owns
 authorization and business decisions. The backend owns the model and tool loop.
 LLM-Runner does not host conversational sessions or approve actions.
 
+## Native quality evaluation
+
+Use `eval` to run a dataset through the same Rust execution path as stdin
+and HTTP. Use `regrade` to score existing receipts without model calls.
+The [quality workflow](bench/quality/README.md) includes runnable examples,
+planning and review fixtures, Docker grading and optional ATIF v2 export.
+
 ## Benchmark: LLM-Runner vs. Orca Agent Engine
 
 Local macOS benchmark, 100 distinct short echo requests per trial, one at a time.
@@ -74,6 +81,13 @@ Look for `status: returned` and `output.text` containing `mock: Review this plan
 Repeat the same request to read the stored receipt. Changing the prompt with the
 same ID is a conflict. Use a new ID for a genuinely new task.
 
+With the same mock gateway and config, run a quality check and grade it again.
+
+```sh
+target/release/llm-runner --config config.local.json --max-in-flight 2 eval --dataset bench/quality/mock --job smoke --attempts 3
+target/release/llm-runner --config config.local.json regrade --dataset bench/quality/mock --job smoke --attempts 3
+```
+
 ## Local HTTP service
 
 Run one instance per trust domain. Provision a separate random service token
@@ -95,6 +109,7 @@ The service reads its configuration and inbound token at startup.
 | 400 / 401 | Invalid request or scope / missing or incorrect service token |
 | 408 / 413 | Upload exceeded 10 seconds / body exceeded 2 MiB |
 | 409 | Already running, conflicting ID, or unconfirmed receipt |
+| 422 | Returned output failed the optional schema check. The original receipt remains committed. |
 | 429 | All execution slots occupied. Back off and retry with the same ID. |
 | 500 / 502 | Local execution error / unconfirmed backend result. Inspect the original receipt before retrying. |
 
@@ -161,9 +176,14 @@ their own network, tool and filesystem restrictions.
 
 Runner returns `protocol`, `request_id`, `operation`, `binding`, `agent`, `revision`,
 `status`, `output`, `output_sha256` and `usage_tokens`. A missing usage count is
-unknown, not zero. Runner checks the response envelope and object type. The host
-must validate the full output schema, evidence, authorization and acceptance
-criteria. A returned result never constitutes approval.
+unknown, not zero. Runner checks the response envelope and object type. Set `verify_schema` to
+`true` in deployment JSON to check the request's full JSON Schema on both
+stdin and HTTP, including replays. The example enables this option. Omission
+preserves the previous behavior. Invalid schemas fail before dispatch.
+A mismatched object stays in the receipt store and is withheld from the caller.
+This delivery check can be enabled without invalidating previous bindings.
+The host still owns evidence, authorization and acceptance criteria.
+A returned result never constitutes approval.
 
 ## Host integrations
 

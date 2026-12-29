@@ -5,6 +5,7 @@
   "model": "replace-with-platform-model",
   "operations": ["propose"],
   "timeout_seconds": 90,
+  "verify_schema": true,
   "state": "/var/lib/runner/nox",
   "backend": {
     "type": "http",

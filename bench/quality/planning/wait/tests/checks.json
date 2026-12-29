@@ -1,0 +1,4 @@
+{
+  "wait_only": {"properties": {"proposals": {"minItems": 1, "maxItems": 1, "items": {"properties": {"id": {"const": "wait"}, "actions": {"maxItems": 0}}}}}},
+  "grounded": {"properties": {"proposals": {"minItems": 1, "items": {"properties": {"evidence_refs": {"const": ["doc:1"]}}}}}}
+}

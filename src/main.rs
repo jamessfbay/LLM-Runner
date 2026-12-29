@@ -1,4 +1,5 @@
 mod backend;
+mod eval;
 mod server;
 mod storage;
 
@@ -21,6 +22,8 @@ const LIMIT: u64 = 2 * 1024 * 1024;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<eval::Command>,
     /// Deployment-owned, never taken from task data.
     #[arg(long)]
     config: PathBuf,
@@ -49,6 +52,9 @@ struct Config {
     timeout_seconds: u64,
     state: PathBuf,
     backend: backend::Backend,
+    // A delivery policy, independent of the already-bound inference request.
+    #[serde(default, skip_serializing)]
+    verify_schema: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,10 +134,41 @@ impl std::fmt::Display for Conflict {
 }
 impl std::error::Error for Conflict {}
 
+#[derive(Debug)]
+struct SchemaMismatch;
+
+impl std::fmt::Display for SchemaMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("returned output failed schema verification")
+    }
+}
+
 fn run(c: &Config, store: &storage::Store, r: Request) -> Result<Receipt> {
-    validate(c, &r).context(InvalidRequest)?;
-    let key = sha(serde_json::to_vec(&(&r.scope, &r.request_id))?);
-    let fingerprint = sha(serde_json::to_vec(&(&r, c))?);
+    let validator = c
+        .verify_schema
+        .then(|| jsonschema::validator_for(&r.output_schema))
+        .transpose()
+        .context(InvalidRequest)?;
+    let receipt = execute(c, store, &r)?;
+    if let Some(validator) = validator {
+        let saved: Value = serde_json::from_slice(&receipt.bytes)?;
+        ensure!(validator.is_valid(&saved["output"]), SchemaMismatch);
+    }
+    Ok(receipt)
+}
+
+fn receipt_key(r: &Request) -> Result<String> {
+    Ok(sha(serde_json::to_vec(&(&r.scope, &r.request_id))?))
+}
+
+fn binding(c: &Config, r: &Request) -> Result<String> {
+    Ok(sha(serde_json::to_vec(&(r, c))?))
+}
+
+fn execute(c: &Config, store: &storage::Store, r: &Request) -> Result<Receipt> {
+    validate(c, r).context(InvalidRequest)?;
+    let key = receipt_key(r)?;
+    let fingerprint = binding(c, r)?;
     let mut receipt = json!({"protocol":VERSION,"request_id":r.request_id,"binding":fingerprint,
         "agent":c.agent,"revision":c.revision,"operation":r.operation,"status":"pending"});
     let pending = serde_json::to_vec(&receipt)?;
@@ -150,7 +187,7 @@ fn run(c: &Config, store: &storage::Store, r: Request) -> Result<Receipt> {
     let budget = Duration::from_secs(r.timeout_seconds.min(c.timeout_seconds));
     let reply = c
         .backend
-        .invoke(&r, c, &fingerprint, budget)
+        .invoke(r, c, &fingerprint, budget)
         .context(DispatchFailed)?;
     ensure!(
         reply.output.is_object(),
@@ -188,6 +225,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config: Config = serde_json::from_slice(&bounded(File::open(cli.config)?)?)?;
     let writer = storage::Store::open(&config.state, cli.store, cli.sync)?;
+    if let Some(command) = cli.command {
+        ensure!(cli.listen.is_none(), "jobs cannot use --listen");
+        return command.run(&config, &writer, cli.sync, cli.max_in_flight as usize);
+    }
     if let (Some(addr), Some(token)) = (cli.listen, cli.auth_file) {
         return server::serve(config, writer, addr, token, cli.max_in_flight as usize);
     }

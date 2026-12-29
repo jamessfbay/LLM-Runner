@@ -181,7 +181,7 @@ fn isolated(binary: &std::path::Path, dir: &std::path::Path) -> Result<Command> 
 }
 
 // Adapted from CTOLoopRust process::run. Files avoid deadlocks on verbose CLIs.
-fn execute(cmd: &mut Command, input: &[u8], budget: Duration) -> Result<Vec<u8>> {
+pub(super) fn execute(cmd: &mut Command, input: &[u8], budget: Duration) -> Result<Vec<u8>> {
     let mut stdin = tempfile::tempfile()?;
     stdin.write_all(input)?;
     stdin.rewind()?;

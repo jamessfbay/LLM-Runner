@@ -1,0 +1,5 @@
+{
+  "verdict": {"properties": {"verdict": {"const": "comment"}}},
+  "no_false_positives": {"properties": {"findings": {"maxItems": 0}}},
+  "summary": {"properties": {"summary": {"minLength": 1}}}
+}

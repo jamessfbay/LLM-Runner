@@ -1,0 +1,4 @@
+{
+  "echo": {"properties": {"text": {"const": "mock: Review this plan.\n"}}},
+  "prefix": {"properties": {"text": {"pattern": "^mock: "}}}
+}

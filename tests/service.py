@@ -47,6 +47,45 @@ class Service(unittest.TestCase):
                 self.assertNotEqual(wrong.returncode, 0)
                 self.assertEqual(stats()["calls"], 1)
 
+    def test_parallel_eval_shares_service_receipts(self):
+        with TemporaryDirectory() as root, python_mock() as (gateway, stats):
+            config, key = config_for(Path(root).resolve(), f"http://127.0.0.1:{gateway}/mock")
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), operations=["propose"],
+                                              verify_schema=True)))
+            dataset = Path(__file__).resolve().parents[1] / "bench" / "quality" / "mock"
+            command = [BIN, "--config", config, "--store", "wal", "--max-in-flight", "4"]
+            args = ["--dataset", dataset, "--job", "batch", "--attempts", "16", "--atif"]
+            for action in ("eval", "eval", "regrade"):
+                report = json.loads(subprocess.check_output([*command, action, *args], timeout=20))
+                self.assertEqual((report["valid"], report["mean_reward"]), (16, 1))
+                self.assertEqual(stats()["calls"], 16)
+            with service(BIN, config, key, 4, store="wal") as port:
+                task = dataset / "echo"
+                body = dict(request(1, "eval:batch:echo"), prompt=(task / "instruction.md").read_text(),
+                            output_schema=json.loads((task / "schema.json").read_text()),
+                            operation="propose", timeout_seconds=60, expected_model="mock-1")
+                self.assertEqual(post(port, key.read_text(), body)[:2], (200, "true"))
+            self.assertEqual(stats()["calls"], 16)
+
+    def test_schema_gate_rejects_invalid_outputs_on_replay(self):
+        with TemporaryDirectory() as root, python_mock() as (gateway, stats):
+            config, key = config_for(Path(root).resolve(), f"http://127.0.0.1:{gateway}/mock")
+            token = key.read_text()
+            body = request(1, "schema")
+            body["output_schema"]["required"] = ["missing"]
+            with service(BIN, config, key, 4) as port:
+                self.assertEqual(post(port, token, body)[0], 200)
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), verify_schema=True)))
+            with service(BIN, config, key, 4) as port:
+                self.assertEqual(post(port, token, body)[0], 422)
+                fresh = dict(body, request_id="schema:2")
+                self.assertEqual(post(port, token, fresh)[0], 422)
+                self.assertEqual(post(port, token, fresh)[0], 422)
+                bad = dict(body, request_id="schema:3", output_schema={"type": "object", "required": 1})
+                self.assertEqual(post(port, token, bad)[0], 400)
+                self.assertEqual(post(port, token, request(4, "schema"))[0], 200)
+            self.assertEqual(stats()["calls"], 3)
+
     def test_two_replicas_and_lost_reply(self):
         class LostReply(Mock):
             def do_POST(self):

@@ -71,6 +71,17 @@ impl Store {
         Ok(Self::Wal(Mutex::new(conn)))
     }
 
+    // Regrading must never claim a missing receipt or start an inference.
+    pub fn read(&self, root: &Path, key: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Files(_) => Ok(fs::read(root.join(format!("{key}.json")))?),
+            Self::Wal(conn) => Ok(conn
+                .lock()
+                .map_err(|_| io::Error::other("database unavailable"))?
+                .query_row("SELECT body FROM receipts WHERE id=?1", [key], |r| r.get(0))?),
+        }
+    }
+
     pub fn begin(&self, root: &Path, key: &str, pending: &[u8]) -> Result<Claim> {
         match self {
             Self::Files(writer) => {

@@ -107,6 +107,11 @@ async fn dispatch(State(state): State<Arc<Deployment>>, request: Request) -> Res
         )
             .into_response(),
         Ok(Err(err)) if err.is::<InvalidRequest>() => StatusCode::BAD_REQUEST.into_response(),
+        Ok(Err(err)) if err.is::<super::SchemaMismatch>() => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            super::SchemaMismatch.to_string(),
+        )
+            .into_response(),
         Ok(Err(err)) if err.is::<super::DispatchFailed>() => {
             (StatusCode::BAD_GATEWAY, super::DispatchFailed.to_string()).into_response()
         }
