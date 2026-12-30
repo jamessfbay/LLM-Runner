@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
@@ -310,6 +311,36 @@ class Teams(unittest.TestCase):
                 self.api(data=dict(id="three", goal="fallback"), expected=202)
                 self.assertIn("succeeded", self.api("/three/events"))
                 self.assertEqual(self.gateway.calls[-1][0], "small")
+
+    def test_unresponsive_probe_does_not_hold_healthy_worker(self):
+        class Slow(BaseHTTPRequestHandler):
+            def do_GET(self):
+                started.set()
+                stop.wait(3)
+
+        started, stop = threading.Event(), threading.Event()
+        with ThreadingHTTPServer(("127.0.0.1", 0), Slow) as peer:
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
+            root = self.root / "live"
+            root.mkdir()
+            cfg, key = config_for(root, f"http://127.0.0.1:{self.gateway.server_port}/mock")
+            cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), agent="b", model="model-b")))
+            try:
+                with remote_service(BIN, cfg, key, 1, store="wal") as port:
+                    workers = [dict(origin=f"http://127.0.0.1:{p}", bearer_file=str(key),
+                                    agent="b", revision="1") for p in (peer.server_port, port)]
+                    self.profile.update(planner=None, reviewer=None, workers=[
+                        dict(member("b"), backend=dict(type="runner_pool", workers=workers))])
+                    with self.service():
+                        self.api(data=dict(id="probe", goal="remote"), expected=202)
+                        self.assertTrue(started.wait(3))
+                        begin = time.monotonic()
+                        self.assertIn("succeeded", self.api("/probe/events"))
+                        self.assertLess(time.monotonic()-begin, .65)
+                        self.assertEqual(len(self.gateway.calls), 1)
+            finally:
+                stop.set()
+                peer.shutdown()
 
     def test_verified_checkpoint_prevents_regrading_an_interrupted_review(self):
         self.profile.update(code_check=dict(image="debian:bookworm-slim", command="cat",

@@ -1,6 +1,7 @@
 """Isolated cross-repo smoke test. No model, GitHub or third-party API calls."""
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ CTO = ROOT / "CTOLoopRust/target/debug/ctoloop"
 
 class Platform(BaseHTTPRequestHandler):
     calls = []
+    messages = []
 
     def do_POST(self):
         msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -21,6 +23,7 @@ class Platform(BaseHTTPRequestHandler):
         assert msg["mode"] == "read_only"
         task = msg["request"]["operation"]
         self.calls.append(task)
+        self.messages.append(msg)
         if task == "review":
             result = {"verdict": "comment", "summary": "local-review", "findings": []}
         else:
@@ -90,6 +93,20 @@ argv = ["true"]
     out = subprocess.check_output([CTO, "--config", config, "review-pr", "--pr", "1", "--json"], cwd=tmp)
     assert json.loads(out)["summary"] == "local-review"
     assert Platform.calls == ["propose", "review"]
+    with sqlite3.connect(tmp / "state/runs.sqlite3") as db:
+        record = json.loads(db.execute(
+            "SELECT payload FROM execution_results WHERE backend='llm-runner' AND task_name='review'"
+        ).fetchone()[0])
+    for config_path, msg in zip([plan, review], Platform.messages):
+        evidence = json.loads(subprocess.check_output(
+            [BIN, "--config", config_path, "evidence"], input=json.dumps(msg["request"]).encode()))
+        assert evidence["binding"] == msg["binding"] and evidence["usage_tokens"] == 15
+        assert evidence["schema_checked"] and evidence["schema"] == "llm-runner.execution/v1"
+        if config_path == review:
+            for name in ("receipt_sha256", "output_sha256", "binding", "usage_tokens"):
+                assert record["runner_" + name] == evidence[name], name
+    assert Platform.calls == ["propose", "review"]
+    print("PASS redacted NOX and CTOLoop execution evidence without redispatch")
     for profile, dataset in [(plan, "planning"), (review, "review")]:
         cases = ROOT / "LLM-Runner" / "bench" / "quality" / dataset
         for action in ("eval", "regrade"):

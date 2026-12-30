@@ -68,7 +68,17 @@ pub(super) async fn dispatch(
         ));
     }
     let mut ready = Vec::new();
-    while let Some(result) = probes.join_next().await {
+    // Give healthy peers a short window to report their capacity. A slow
+    // peer must not consume the entire probe budget on every dispatch.
+    let mut selection_deadline = None;
+    loop {
+        let result = match selection_deadline {
+            None => probes.join_next().await,
+            Some(end) => tokio::time::timeout_at(end, probes.join_next())
+                .await
+                .unwrap_or(None),
+        };
+        let Some(result) = result else { break };
         let Ok(Ok((worker, s))) = result else {
             continue;
         };
@@ -80,6 +90,8 @@ pub(super) async fn dispatch(
             && s.agent == worker.agent
             && s.revision == worker.revision
         {
+            selection_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(20));
             ready.push((
                 std::cmp::Reverse(s.available),
                 sha(format!("{binding}:{}", worker.origin)),
@@ -87,6 +99,7 @@ pub(super) async fn dispatch(
             ));
         }
     }
+    probes.abort_all();
     ready.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut request = serde_json::to_value(r)?;
     let id = format!("worker:{binding}");

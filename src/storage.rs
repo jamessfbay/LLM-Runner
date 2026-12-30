@@ -30,6 +30,34 @@ pub enum Claim {
     Acquired(Option<File>),
 }
 
+// Offline export must never initialize a store or claim a missing request.
+pub fn read_existing(root: &Path, mode: StoreMode, key: &str) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(root)?;
+    ensure!(
+        root.is_absolute() && meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+        "private state directory required"
+    );
+    let db = root.join("receipts.sqlite3");
+    match mode {
+        StoreMode::Files => {
+            ensure!(
+                root.join(".files").is_file() && !db.try_exists()?,
+                "expected file store"
+            );
+            Ok(fs::read(root.join(format!("{key}.json")))?)
+        }
+        StoreMode::Wal => {
+            ensure!(!root.join(".files").try_exists()?, "expected WAL store");
+            let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Ok(conn.query_row(
+                "SELECT body FROM receipts WHERE id=?1 AND finished=1",
+                [key],
+                |row| row.get(0),
+            )?)
+        }
+    }
+}
+
 impl Store {
     pub fn open(root: &Path, mode: StoreMode, sync: SyncMode) -> Result<Self> {
         ensure!(root.is_absolute(), "absolute state path required");

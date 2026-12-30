@@ -25,7 +25,7 @@ const LIMIT: u64 = 2 * 1024 * 1024;
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Option<eval::Command>,
+    command: Option<Command>,
     /// Deployment-owned, never taken from task data.
     #[arg(long)]
     config: PathBuf,
@@ -46,6 +46,14 @@ struct Cli {
     sync: storage::SyncMode,
     #[arg(long, value_enum, default_value_t)]
     store: storage::StoreMode,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    #[command(flatten)]
+    Evaluation(eval::Command),
+    /// Verify an existing receipt against the original stdin request, without dispatch.
+    Evidence,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -237,6 +245,54 @@ struct Engine {
     capacity: usize,
 }
 
+// Hash only the structured output for comparisons. A host may separately hash
+// its entire CLI response, including the receipt envelope and a newline.
+fn evidence(c: &Config, mode: storage::StoreMode) -> Result<()> {
+    let r: Request = serde_json::from_slice(&bounded(io::stdin().lock())?)
+        .map_err(|_| anyhow::anyhow!(InvalidRequest))?;
+    validate(c, &r).context(InvalidRequest)?;
+    ensure!(!r.request_id.starts_with("team:"), InvalidRequest);
+    let key = receipt_key(&r)?;
+    let bytes = storage::read_existing(&c.state, mode, &key)
+        .map_err(|_| anyhow::anyhow!("receipt unavailable"))?;
+    let saved: Value =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid receipt"))?;
+    let fingerprint = binding(c, &r)?;
+    ensure!(
+        saved["protocol"] == VERSION
+            && saved["binding"] == fingerprint
+            && saved["request_id"] == r.request_id
+            && saved["agent"] == c.agent
+            && saved["revision"] == c.revision
+            && saved["operation"] == r.operation,
+        Conflict::Binding
+    );
+    ensure!(saved["status"] == "returned", Conflict::Pending);
+    let output = &saved["output"];
+    let digest = sha(serde_json::to_vec(output)?);
+    ensure!(
+        output.is_object()
+            && saved["output_sha256"] == digest
+            && saved
+                .get("usage_tokens")
+                .is_some_and(|v| v.is_null() || v.is_u64()),
+        "invalid receipt"
+    );
+    if c.verify_schema {
+        let validator = jsonschema::validator_for(&r.output_schema)
+            .map_err(|_| anyhow::anyhow!(InvalidRequest))?;
+        ensure!(validator.is_valid(output), SchemaMismatch);
+    }
+    println!(
+        "{}",
+        json!({"schema":"llm-runner.execution/v1",
+        "receipt_key":key, "binding":fingerprint, "receipt_sha256":sha(bytes),
+        "output_sha256":digest, "usage_tokens":saved["usage_tokens"],
+        "schema_checked":c.verify_schema})
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config: Config = serde_json::from_slice(&bounded(File::open(cli.config)?)?)?;
@@ -247,6 +303,13 @@ fn main() -> Result<()> {
         ),
         "workspace and runner_pool backends require a team profile"
     );
+    if let Some(Command::Evidence) = cli.command {
+        ensure!(
+            cli.listen.is_none() && cli.sandbox_pool == 0,
+            "evidence requires offline mode"
+        );
+        return evidence(&config, cli.store);
+    }
     let writer = storage::Store::open(&config.state, cli.store, cli.sync)?;
     let capacity = usize::from(cli.max_in_flight);
     let engine = Arc::new(Engine {
@@ -257,9 +320,9 @@ fn main() -> Result<()> {
         slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
     });
     let pool = usize::from(cli.sandbox_pool);
-    if let Some(command) = cli.command {
+    if let Some(Command::Evaluation(job)) = cli.command {
         ensure!(cli.listen.is_none(), "jobs cannot use --listen");
-        return command.run(engine, pool);
+        return job.run(engine, pool);
     }
     if let (Some(addr), Some(token)) = (cli.listen, cli.auth_file) {
         return server::serve(engine, addr, token, cli.service, pool);
