@@ -21,6 +21,8 @@ pub(super) fn routes(team: Arc<Team>) -> Router {
         .route("/v1/teams/{id}", get(status))
         .route("/v1/teams/{id}/events", get(events))
         .route("/v1/teams/{id}/cancel", post(cancel))
+        .route("/v1/teams/{id}/guidance", post(guide))
+        .route("/v1/teams/{id}/episode", get(episode))
         .route("/v1/teams/{id}/approve", post(approve))
         .with_state(team)
 }
@@ -50,6 +52,7 @@ async fn submit(State(team): State<Arc<Team>>, request: Request) -> HttpResult {
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let goal: Goal = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
     if identifier(&goal.id).is_err()
+        || (team.guidance.is_some() && goal.id.starts_with("mil-"))
         || goal.goal.trim().is_empty()
         || goal
             .memory_from
@@ -101,6 +104,58 @@ async fn status(State(team): State<Arc<Team>>, Param(id): Param<String>) -> Http
 
 async fn cancel(State(team): State<Arc<Team>>, Param(id): Param<String>) -> HttpResult {
     change(team, id, "active", "cancelled").await
+}
+
+async fn episode(State(team): State<Arc<Team>>, Param(id): Param<String>) -> HttpResult {
+    Ok(data(
+        blocking(move || team.queue.episode(&id))
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?,
+    ))
+}
+
+async fn guide(
+    State(team): State<Arc<Team>>,
+    Param(id): Param<String>,
+    request: Request,
+) -> HttpResult {
+    let token = request
+        .headers()
+        .get("x-team-guidance")
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if team.guidance != Some(Sha256::digest(token.as_bytes()).into()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let raw = tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(request.into_body(), 16384),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let input: guidance::Input =
+        serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !input.valid(team.profile.allow_guidance_trials == Some(true)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    use guidance::Outcome::*;
+    let outcome = blocking(move || {
+        let result = team.queue.guide(id, input)?;
+        if matches!(result, Queued) {
+            team.wake()
+        }
+        Ok(result)
+    })
+    .await?;
+    match outcome {
+        Queued | Duplicate => Ok((
+            StatusCode::ACCEPTED,
+            data(json!({"duplicate":matches!(outcome,Duplicate)})),
+        )
+            .into_response()),
+        Conflict => Err(StatusCode::CONFLICT),
+        Full => Err(StatusCode::TOO_MANY_REQUESTS),
+    }
 }
 
 async fn approve(

@@ -9,6 +9,7 @@ pub(super) struct ReviewState {
 }
 
 pub(super) struct Round {
+    hint: Option<String>,
     pub(super) goal: Goal,
     pub(super) memory: Value,
     pub(super) progress: Progress,
@@ -112,9 +113,12 @@ impl Team {
             if let Some(backend) = &m.backend {
                 config.backend = backend.clone();
             }
-            let prompt = json!({"role":stage,"member":m.name,"instructions":m.instructions,"goal":round.goal.goal,
+            let mut prompt = json!({"role":stage,"member":m.name,"instructions":m.instructions,"goal":round.goal.goal,
                 "round":round.progress.round,"memory":round.memory,"context":context,
                 "token_limit":self.profile.tokens_per_call});
+            if let Some(hint) = round.hint.as_ref().filter(|_| stage != "review") {
+                prompt["advisory_context"] = json!(hint);
+            }
             let mut request_id = format!("team:{id}:{}:{stage}:{}", round.progress.round, m.name);
             if let Some(node) = node {
                 request_id.push(':');
@@ -332,11 +336,19 @@ impl Team {
             r.progress.feedback = review;
         }
         Ok(if passed {
-            if p.require_approval {
+            if r.progress
+                .guidance
+                .as_ref()
+                .is_some_and(|g| g.arm != "primary")
+            {
+                "trial_passed"
+            } else if p.require_approval {
                 "awaiting_approval"
             } else {
                 "succeeded"
             }
+        } else if p.guidance_after_round == Some(r.progress.round) {
+            "awaiting_guidance"
         } else if r.progress.round >= p.max_rounds {
             "exhausted"
         } else {
@@ -354,7 +366,15 @@ impl Team {
         } else {
             Value::Null
         };
+        let hint = if let Some(g) = progress.guidance.clone() {
+            let team = self.clone();
+            let id = goal.id.clone();
+            spawn_blocking(move || team.queue.hint(&id, &g)).await??
+        } else {
+            None
+        };
         let mut r = Round {
+            hint,
             goal,
             memory,
             progress,

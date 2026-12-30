@@ -27,7 +27,8 @@ impl History {
         let mut history = Self::default();
         let mut jobs = tx.prepare_cached(
             "SELECT id,substr(json_extract(goal,'$.goal'),1,256),status FROM jobs
-             WHERE status IN ('succeeded','exhausted') ORDER BY seq DESC LIMIT ?1",
+             WHERE status IN ('succeeded','exhausted') AND json_extract(progress,'$.guidance') IS NULL
+             ORDER BY seq DESC LIMIT ?1",
         )?;
         let mut events=tx.prepare_cached(
             "SELECT json_extract(detail,'$.scores[0].member'),json_extract(detail,'$.final_ms'),status

@@ -24,6 +24,9 @@ pub struct Options {
     team_config: Option<PathBuf>,
     #[arg(long, requires = "team_config")]
     team_approval_file: Option<PathBuf>,
+    /// Independent operator credential for failed-round guidance, not approval.
+    #[arg(long, requires = "team_config")]
+    team_guidance_file: Option<PathBuf>,
     #[arg(long,requires="team_config",value_parser=clap::value_parser!(u16).range(1..=4096))]
     team_queue: Option<u16>,
     #[arg(long,requires="team_config",value_parser=clap::value_parser!(u16).range(1..=64))]
@@ -95,6 +98,13 @@ pub fn serve(
     ensure!(addr.ip().is_loopback(), "listen on loopback only");
     let token = read_token(file)?;
     let approval = opts.team_approval_file.map(read_token).transpose()?;
+    let guidance = opts.team_guidance_file.map(read_token).transpose()?;
+    ensure!(
+        guidance
+            .as_ref()
+            .is_none_or(|g| g != &token && Some(g) != approval.as_ref()),
+        "guidance token must be independent"
+    );
     ensure!(
         approval.as_ref() != Some(&token),
         "approval token must be independent"
@@ -106,6 +116,7 @@ pub fn serve(
                 engine.clone(),
                 &path,
                 approval.map(|s| Sha256::digest(s).into()),
+                guidance.map(|s| Sha256::digest(s).into()),
                 opts.team_queue.unwrap_or(64),
             )
         })

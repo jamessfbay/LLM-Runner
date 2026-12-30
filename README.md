@@ -9,6 +9,9 @@ Teams can also use disposable, isolated Docker workspaces.
 
 [Engineering releases](bench/engineering.md) · [八项目集成与优化路线](ECOSYSTEM.zh-CN.md)
 
+[Minimal intervention learning](bench/intervention.md): opt-in failed-round
+checkpoints, operator hints, blinded retry controls and offline re-verification.
+
 Export redacted execution evidence without redispatch using `llm-runner evidence`.
 Check frozen replay and shadow cohorts with `runner-pairs`. The pinned NOX
 integration also requires separate evaluator and CI signatures before staging.

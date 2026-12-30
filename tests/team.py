@@ -70,6 +70,8 @@ class Gateway(BaseHTTPRequestHandler):
                 self.server.started.set()
                 self.server.release.wait(6)
             passed = agent in ("b", "small", "large") and (args["round"] == 2 or goal != "iterate")
+            if goal == "needs-hint":
+                passed = "scope" in args.get("advisory_context", "")
             output = {"title": "ok" if passed else "bad"}
             if goal == "bad-schema":
                 output["extra"] = "invalid"
@@ -102,6 +104,9 @@ class Teams(unittest.TestCase):
         self.approval = self.root / "approval"
         self.approval.touch(mode=0o600)
         self.approval.write_text(secrets.token_hex(32))
+        self.guidance = self.root / "guidance"
+        self.guidance.touch(mode=0o600)
+        self.guidance.write_text(secrets.token_hex(32))
         self.profile = dict(operation="echo", planner=member("plan"), workers=[member("a"), member("b")],
                             reviewer=member("audit"), max_rounds=2, max_calls=7,
                             max_cost_microusd=35, max_tokens=50, tokens_per_call=10,
@@ -115,6 +120,10 @@ class Teams(unittest.TestCase):
         path.write_text(json.dumps(self.profile))
         cmd = [BIN, "--config", self.config, "--auth-file", self.key, "--listen", "127.0.0.1:0",
                "--team-config", path, "--store", "wal", "--team-queue", "1"]
+        if self.profile.get("guidance_after_round"):
+            cmd.extend(["--team-guidance-file", self.guidance])
+            if self.profile.get("allow_guidance_trials"):
+                cmd[cmd.index("--team-queue") + 1] = "4"
         if self.profile.get("require_approval"):
             cmd.extend(["--team-approval-file", self.approval])
         with subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True) as child:
@@ -195,6 +204,63 @@ class Teams(unittest.TestCase):
             for goal, status in [("bad-schema", "exhausted"), ("unknown", "blocked"), ("over", "budget_exceeded")]:
                 self.api(data=dict(id=goal, goal=goal), expected=202)
                 self.assertIn(status, self.api(f"/{goal}/events"))
+
+    def test_guidance_restart_and_blinded_replay(self):
+        self.profile.update(guidance_after_round=1, allow_guidance_trials=True, require_approval=True)
+        headers = {"x-team-guidance": self.guidance.read_text()}
+        with self.service():
+            self.api(data=dict(id="assist", goal="needs-hint"), expected=202)
+            self.assertIn("awaiting_guidance", self.api("/assist/events"))
+            pin = self.api("/assist/episode")["checkpoint"]
+            self.assertEqual(len(pin), 64)
+            self.api("/assist/approve", {}, 409, **{"x-team-approval":self.approval.read_text()})
+        with self.service():
+            request = dict(checkpoint=pin, actor="script", kind="direction", seconds=0,
+                           hint="Check this scope", heuristic="Review scope boundaries")
+            path = "/assist/guidance"
+            self.api(path, request, 403, **{"x-team-guidance":self.approval.read_text()})
+            self.api(path, dict(request, checkpoint="0"*64), 409, **headers)
+            self.api(path, dict(request, kind="authorization"), 400, **headers)
+            self.assertFalse(self.api(path, request, 202, **headers)["duplicate"])
+            self.assertTrue(self.api(path, request, 202, **headers)["duplicate"])
+            self.api(path, dict(request, hint="changed"), 409, **headers)
+            for arm in self.api("/assist/episode")["arms"].values():
+                self.api("/"+arm["job"]+"/events")
+            episode = self.api("/assist/episode")
+            self.assertEqual(episode["checkpoint"], pin)
+            self.assertEqual(episode["before"]["calls"], 4)
+            self.assertEqual(episode["status"], "awaiting_approval")
+            self.assertNotIn(request["hint"], json.dumps(episode)+self.api("/assist/events"))
+            arms = episode["arms"]
+            self.assertEqual({k:v["checks_passed"] for k,v in arms.items()},
+                             dict(primary=True, retry=False, reflection=False, heuristic=True))
+            self.assertEqual({v["calls"] for v in arms.values()}, {7})
+            self.assertEqual(len(self.gateway.calls), 4 + 3*4)
+            self.assertFalse(any("advisory_context" in args for agent,args,_ in self.gateway.calls if agent=="audit"))
+            self.api("/"+arms["heuristic"]["job"]+"/approve", {}, 409,
+                     **{"x-team-approval":self.approval.read_text()})
+            self.cli("approve", "assist", "--approval-file", self.approval)
+            self.api(data=dict(id="leak", goal="memory", memory_from="assist"),expected=422)
+
+    def test_guidance_no_budget_reset_or_cancel_bypass(self):
+        self.profile.update(guidance_after_round=1, max_calls=4)
+        headers = {"x-team-guidance":self.guidance.read_text()}
+        with self.service():
+            for name in ("cancel", "budget"):
+                path = "/" + name
+                self.api(data=dict(id=name, goal="iterate"),expected=202)
+                self.assertIn("awaiting_guidance", self.api(path+"/events"))
+                req = dict(checkpoint=self.api(path+"/episode")["checkpoint"],
+                           actor="human", kind="location", seconds=30, hint="Look in the parser")
+                self.api(path+"/guidance", dict(req, heuristic="test"),400,**headers)
+                if name == "cancel":
+                    self.api(path+"/cancel", {})
+                    self.api(path+"/guidance", req,409,**headers)
+                else:
+                    self.api(path+"/guidance", req,202,**headers)
+                    self.assertIn("budget_exhausted",self.api(path+"/events"))
+                    self.assertIsNone(self.api(path+"/episode")["arms"]["primary"]["checks_passed"])
+            self.assertEqual(len(self.gateway.calls), 8)
 
     def test_atomic_cost_reservation(self):
         self.profile.update(max_cost_microusd=10)

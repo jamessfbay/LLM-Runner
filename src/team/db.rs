@@ -8,8 +8,8 @@ use std::{
 
 pub(super) struct Queue {
     db: Mutex<Connection>,
-    writer: writer::Writer,
-    limit: u16,
+    pub(super) writer: writer::Writer,
+    pub(super) limit: u16,
     listeners: Mutex<HashMap<String, watch::Sender<()>>>,
     _owner: File,
 }
@@ -22,7 +22,7 @@ pub(super) enum Submit {
     InvalidMemory,
 }
 
-fn record(tx: &Transaction, id: &str, status: &str, detail: Value) -> Result<()> {
+pub(super) fn record(tx: &Transaction, id: &str, status: &str, detail: Value) -> Result<()> {
     tx.execute(
         "INSERT INTO events(job,status,detail) VALUES (?1,?2,?3)",
         params![id, status, detail.to_string()],
@@ -56,7 +56,12 @@ impl Queue {
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status,seq);
             CREATE TABLE IF NOT EXISTS events (
               seq INTEGER PRIMARY KEY,job TEXT NOT NULL,status TEXT NOT NULL,detail TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS job_events ON events(job,seq);",
+            CREATE INDEX IF NOT EXISTS job_events ON events(job,seq);
+            CREATE TABLE IF NOT EXISTS guidance (
+              job TEXT PRIMARY KEY, parent TEXT NOT NULL, arm TEXT NOT NULL,
+              checkpoint TEXT NOT NULL, before_progress TEXT NOT NULL,
+              request_hash TEXT NOT NULL, hint TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+              UNIQUE(parent,arm));",
         )?;
         let tx = db.transaction()?;
         ensure!(
@@ -79,7 +84,7 @@ impl Queue {
         })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(super) fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap()
     }
 
@@ -102,7 +107,7 @@ impl Queue {
             }
             if let Some(source) = &memory {
                 if !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='succeeded')",
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='succeeded' AND json_extract(progress,'$.guidance') IS NULL)",
                     [source],
                     |r| r.get::<_, bool>(0),
                 )? {
@@ -179,7 +184,7 @@ impl Queue {
             let id = key.as_str();
             let changed = tx.execute(
                 "UPDATE jobs SET status=?1,progress=coalesce(?2,progress) WHERE id=?3 AND
-            (status=?4 OR (?4='active' AND status IN ('running','queued','awaiting_approval')))",
+            (status=?4 OR (?4='active' AND status IN ('running','queued','awaiting_approval','awaiting_guidance')))",
                 params![to, progress, id, from],
             )?;
             if changed == 0 {

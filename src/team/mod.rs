@@ -2,6 +2,7 @@
 mod code_check;
 mod db;
 mod graph;
+mod guidance;
 mod history;
 mod http;
 mod workflow;
@@ -50,6 +51,10 @@ struct Profile {
     max_cost_microusd: Option<u64>,
     #[serde(default)]
     require_approval: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance_after_round: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_guidance_trials: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -62,6 +67,8 @@ struct Goal {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Progress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance: Option<guidance::Receipt>,
     round: u32,
     calls: u32,
     tokens: u64,
@@ -97,6 +104,7 @@ pub(crate) struct Team {
     schema: jsonschema::Validator,
     rules: Rules,
     approval: Option<[u8; 32]>,
+    guidance: Option<[u8; 32]>,
     queue: db::Queue,
     wake: watch::Sender<()>,
 }
@@ -106,9 +114,18 @@ impl Team {
         engine: Arc<Engine>,
         path: &Path,
         approval: Option<[u8; 32]>,
+        guidance: Option<[u8; 32]>,
         limit: u16,
     ) -> Result<Arc<Self>> {
         let mut profile: Profile = serde_json::from_slice(&bounded(File::open(path)?)?)?;
+        ensure!(
+            profile.guidance_after_round.is_some() == guidance.is_some()
+                && profile
+                    .guidance_after_round
+                    .is_none_or(|n| n > 0 && n < profile.max_rounds)
+                && (profile.allow_guidance_trials != Some(true) || guidance.is_some()),
+            "guidance requires an independent key and a remaining round"
+        );
         ensure!(
             profile.require_approval == approval.is_some(),
             "approval policy and --team-approval-file must match"
@@ -182,6 +199,7 @@ impl Team {
             schema,
             rules,
             approval,
+            guidance,
             queue,
             wake: watch::channel(()).0,
         }))
