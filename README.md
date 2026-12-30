@@ -241,6 +241,22 @@ A returned result never constitutes approval.
 
 Existing CLI integrations do not switch to HTTP automatically.
 
+## Development FinQA probe
+
+From LLM-Runner with Python 3.11+ and the sibling native KG example already built:
+
+```sh
+python3 -I tools/dev_probe_runner.py ../LLM-KG/target/release/examples/dev_evidence_batch < requests.json
+```
+
+Stdin is one JSON array of objects containing only `question` (string),
+`pre_text` and `post_text` (string arrays), and `table` (array of string arrays).
+The bridge sends NDJSON to up to four isolated KG processes (90 seconds each).
+Stdout is one JSON object with `observations` in input order and `workers` equal
+to the number of shards (zero for empty input). Invalid input, failed processes,
+malformed replies or per-shard count mismatches fail nonzero with no partial
+result. This local development tool does not grade, train or deploy.
+
 ## Tests
 
 ```sh
@@ -249,6 +265,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
 cargo build --release --locked
 python3 tests/service.py -v
+python3 -I tests/test_dev_probe_runner.py -v
 ```
 
 The Rust and HTTP tests use local fixtures. The optional cross-repository smoke
