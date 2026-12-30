@@ -1,0 +1,22 @@
+{
+  "schema": "llm-runner.engineering-stack/v1",
+  "revisions": {
+    "NOX": "f78c2a0a3fd0e85cd5810446d771bf2d1f5a41f4",
+    "CTOLoopRust": "683d289b940189d7dc5470925995d35d2165836c",
+    "LLM-Runner": "aeb86ede00e64cc4e35a8c49f0f9a3f07fc95ca9",
+    "LLM-KEE": "2c612b2a20ed7cc1396087b1da4345ab13dcc2fb",
+    "LLM-CLAW": "588ab97a1a0ccbd4f4f1b638b4596299d02278ee",
+    "LLM-KG": "98b9736b851de65b67b79b6a64db45eb670b953a",
+    "LLM-MemShare": "1c30eaa46df8ddca48ecf87a73cc02f2ad908dc7",
+    "PERFITRSI": "cf5418f89fa2d00e7e61a6c323d5ffcb954cdf2f"
+  },
+  "contracts": {
+    "runner": "llm-runner/v1",
+    "receipt": "llm-runner.execution/v1",
+    "cohort": "llm-runner.repair-cohort/v1",
+    "panel": "nox.paired/v1",
+    "ci": "nox.ci-pairs/v1",
+    "policy": "ctoloop-repair/v1",
+    "rsi": "0.13.0"
+  }
+}

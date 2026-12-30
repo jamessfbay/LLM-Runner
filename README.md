@@ -7,6 +7,13 @@ Teams can also use disposable, isolated Docker workspaces.
 
 [Alma、Orca 与 LLM-Runner 的功能和性能对比](bench/comparison.zh-CN.md) · [Team benchmarks](bench/team-speed.md)
 
+[Engineering releases](bench/engineering.md) · [八项目集成与优化路线](ECOSYSTEM.zh-CN.md)
+
+Export redacted execution evidence without redispatch using `llm-runner evidence`.
+Check frozen replay and shadow cohorts with `runner-pairs`. The pinned NOX
+integration also requires separate evaluator and CI signatures before staging.
+Neither a Runner result nor an unsigned comparison can authorize deployment.
+
 ## Run an agent team
 
 One operator or AI can submit a goal, follow events, inspect costs and failed

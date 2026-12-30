@@ -77,3 +77,11 @@ python3 bench/team_speed.py --compare-slots --samples 100 --repeat 3
 ```
 
 [复测数据](team-recheck.jsonl)由新增对照开关前的脚本生成，使用默认 8 个执行槽。更新后的脚本会额外输出 `slots`。查看[测试代码](team_speed.py)和[完整三轮报告](team-speed.md)。
+
+## 七、下一阶段最值得优化的方向
+
+优先复用 CTOLoopRust 的任务队列、工作树和交付流程。P0 先解决宿主与 PERFITRSI 的版本匹配，冻结真实任务和独立验收条件，统计退步和每次成功修复成本。P1 接入可撤销的经验引用与按预算派发的 Worker。P2 在相同持久化条件下优化调度和 SSE 时延。
+
+[八个项目的职责、验收条件与复现步骤](../ECOSYSTEM.zh-CN.md)
+
+[完整同步三轮复测](engineering.md)：单候选 P50 中位数 31.622 ms，四候选 42.680 ms，八并发四候选 50.11 任务/秒、P95 中位数 210.942 ms。该本地模拟对照没有使用远程 Worker 池，不能将波动归因于新调度逻辑。
