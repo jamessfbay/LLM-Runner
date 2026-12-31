@@ -23,3 +23,38 @@ stubs in a disposable directory, with a 15-second timeout per subprocess.
 It never runs the source or emitted JS. Compilation does not test runtime behavior.
 
 Tests: `python3 -I -B -m unittest discover -s tests -p 'test_repair_run.py'`.
+
+## Paired Go repair evidence
+
+Separate from the single-source Remotion compiler, this path rechecks a
+precommitted panel using the sibling CTOLoop Go verifier. From LLM-Runner:
+
+```sh
+python3 -I -B ../CTOLoopRust-go-release/tools/repair_pair.py --fingerprint
+python3 -I -B tools/paired_repair.py "$FROZEN_MANIFEST_SHA256" < panel.json
+python3 -B -m unittest discover -s tests -p test_paired_repair.py
+```
+
+Before collecting results, freeze the manifest digest outside the panel.
+Use SHA-256 of Python `json.dumps(value, sort_keys=True, separators=(",", ":"),
+ensure_ascii=True, allow_nan=False).encode("ascii")` for JSON digests.
+Do not take the expected digest from the submitting agent.
+
+- Input: `{manifest: {plan, tasks}, pairs}`. Tasks and pairs are arrays of
+  1 to 32 unique cases in the same order. Each task has `case`, `package`
+  and `controls_sha256` (digest of that case's controls object).
+- Plan: `snapshot_sha256`, `scope`, `model`, `verifier_sha256` (fingerprint
+  above), `budget`, `baseline_policy_sha256`, `candidate_policy_sha256`.
+  Policies must differ. Each pair has `case`, `controls`, `baseline` and
+  `candidate`. See CTOLoop's REPAIR_VERIFY.md for arm and test fields,
+  and tests/test_paired_repair.py for a complete synthetic panel.
+- The CLI bounds stdin and canonical panel size to 8 MiB, each canonical
+  verifier request to 2 MiB, and verification to two concurrent processes
+  with a 10-second timeout each. Any error rejects the entire panel.
+- Output: manifest digest, ordered receipts, wins, losses and ties by test
+  pass status. Both authorization flags are always false. No release,
+  training or policy change is triggered.
+
+Use a trusted offline collector. This measures recorded outcomes, not
+provenance or generalization. It neither starts models nor enforces live
+spend; reported usage is checked against the frozen per-arm cap.
