@@ -1,64 +1,64 @@
-# 一个人或一个 AI 如何管理工程 Agent 团队
+# Managing an engineering agent team as a single person or AI
 
-目标是让负责人指定仓库、任务、预算和验收规则，日常排队、执行、验证和失败分析由系统完成。负责人只需处理权限不足、证据冲突、预算用尽和发布审批。当前已分别验证只读宿主调用、离线评测和合成发布流程。真实修复的配对采集及无人值守生产运行仍待接入。
+The lead specifies a repository, task, budget and acceptance rules. The system handles queuing, execution, verification and failure analysis. The lead intervenes for missing permissions, conflicting evidence, exhausted budgets and release approvals. Separate checks cover read-only host calls, offline evaluation and synthetic releases. Collecting paired real repairs and running unattended in production remain open.
 
-## 八个项目的职责
+## Responsibilities across eight projects
 
-| 项目 | 复用的本地能力 | 与 Runner 的边界 |
+| Project | Local capabilities | Integration with Runner |
 | --- | --- | --- |
-| NOX | Rust 工程集成程序、共享契约、定时扫描、PostgreSQL 恢复、独立签名验证 | 请求规划建议，协调学习与发布。保留恢复日志和签名校验 |
-| CTOLoopRust | 任务队列、租约、独立工作树、验证、PR、失败发现和脱敏导出 | 掌管代码写入、分支、实际生效策略。现有 Runner 适配器只允许 review 和 diagnosis |
-| LLM-Runner | 只读模型调用、团队并发、预算、持久化回执、离线重评 | 提供建议和可核对的执行记录，检查冻结样本是否齐全。验收由独立 CI 给出 |
-| LLM-MemShare | 授权、版本化读取、交接租约、撤权 | 每次使用共享经验前重新授权，禁止从 Runner 历史绕过撤权 |
-| LLM-CLAW | 提取工程证据，核对原文、引用位置和摘要 | 提供可追溯依据。模型总结单独标记 |
-| LLM-KG | 按运行隔离入库和检索 | 返回有作用域的证据引用，跨项目使用另行授权 |
-| LLM-KEE | 根据失败生成待评审候选，记录晋级和回滚经验 | 仅生成建议与草稿，不能改线上策略 |
-| PERFITRSI | 注册、快照、配对实验、审批、灰度、晋级和回滚 | 独立评估方提交签名结果，宿主回读确认。Runner 不持有发布权限 |
+| NOX | Rust engineering integration, shared contracts, scheduled scans, PostgreSQL recovery and independent signature verification | Requests planning advice and coordinates learning and releases. Retains recovery logs and checks signatures |
+| CTOLoopRust | Queue, leases, isolated worktrees, verification, PRs, failure discovery and redacted exports | Owns code writes, branches and effective policy. The Runner adapter allows only review and diagnosis |
+| LLM-Runner | Read-only model calls, team concurrency, budgets, persistent receipts and offline rescoring | Advises, records verifiable execution details and checks frozen sample coverage. Independent CI determines acceptance |
+| LLM-MemShare | Authorization, versioned reads, handoff leases and revocation | Reauthorize before each use of shared experience. Runner history cannot override revocation |
+| LLM-CLAW | Engineering evidence extraction and checks of original text, reference locations and digests | Supplies traceable evidence. Labels model summaries separately |
+| LLM-KG | Ingestion and retrieval isolated by run | Returns scoped evidence references. Cross-project use requires separate permission |
+| LLM-KEE | Generates candidates for review from failures and records promotion and rollback experience | Produces advice and drafts only. Cannot change live policy |
+| PERFITRSI | Registration, snapshots, paired experiments, approvals, canaries, promotion and rollback | An independent evaluator submits signed results and the host confirms by reading them back. Runner has no release authority |
 
-本地对照入口为同级目录下的 `NOX/docs/SYSTEM_BLUEPRINT.md`、`NOX/integrations/engineering/{README.md,OPERATIONS.md,src/evidence.rs}`、`CTOLoopRust/src/{agent.rs,rsi.rs,rsi/driver.rs}` 和 `CTOLoopRust/PERFITRSI.md`。部分集成代码尚在本地工作树，复现前要核对代码与二进制来源。
+Inspect sibling checkouts at `NOX/docs/SYSTEM_BLUEPRINT.md`, `NOX/integrations/engineering/{README.md,OPERATIONS.md,src/evidence.rs}`, `CTOLoopRust/src/{agent.rs,rsi.rs,rsi/driver.rs}` and `CTOLoopRust/PERFITRSI.md`. Some integration code exists only in local worktrees. Verify source and binary provenance before reproduction.
 
-## 七、下一阶段最值得优化的方向
+## 7. Optimization priorities
 
-| 顺序 | 先交付什么 | 验收条件 |
+| Priority | First deliverable | Acceptance criteria |
 | --- | --- | --- |
-| P0.1 | 固定八仓版本，独立构建兼容的 RSI。把下方两组联调接入跨仓 CI | 干净检出可重建，保存提交号、构建摘要和契约版本。版本不符在创建实验前失败 |
-| P0.2 | 从一个仓库、一类修复停滞开始，接入独立 CI 与费用记录。复用 CTOLoopRust 的队列、工作树和 PR | 每个冻结样本双臂齐全，证据和来源可追溯。缺成本、缺验收、版本错配或整题消失均阻止送审 |
-| P0.3 | 只读影子评测，先比较同一模型、预算和检出下的两种修复策略 | 公布通过率、改善与退步数、每个验收成功任务的成本、P95、违规和人工接管率。按事先约定的规则送审 |
-| P1.1 | 按任务引用共享经验，执行前经 NOX recall 重查 MemShare 授权、版本、证据和当前策略 | 撤权、回滚或版本变化后下一次使用被拒绝，包括恢复任务和历史缓存。撤权与已上线策略的回滚分开处理 |
-| P1.2 | 宿主按任务显式选择单调用或团队，按配额调并发，按租约派发远端 Worker | 重启、超时或租约丢失时不重复付费，结果不确定则暂停核对。旧的单调用任务预算保持不变 |
-| P2 | 对队列、持久化、网关、验证、SSE 分段计时，按瓶颈优化 | 相同任务、调用数、完整同步和验收条件下比较至少三轮。再挑战单候选 P50 低于 10 ms |
+| P0.1 | Pin all eight repositories, build compatible RSI separately and add both integrations below to cross-repository CI | Rebuild from a clean checkout and retain commit IDs, build digests and contract versions. Reject mismatches before experiment creation |
+| P0.2 | Start with one repository and one type of stalled repair. Connect independent CI and cost records to CTOLoopRust's queue, worktrees and PRs | Both arms cover every frozen case with traceable evidence. Missing costs, acceptance results or entire cases and version mismatches block review |
+| P0.3 | Compare two repair strategies in read-only shadow mode with identical model, budget and checkout | Report pass rate, fixes, regressions, cost per accepted task, P95, violations and human takeover rate. Use predeclared review rules |
+| P1.1 | Reference shared experience per task. Recheck MemShare authorization, version, evidence and current policy through NOX recall before execution | Deny the next use after revocation, rollback or version change, including resumed tasks and cached history. Handle live policy rollback separately from revocation |
+| P1.2 | Let the host select a single call or team per task, control concurrency by quota and dispatch remote workers under leases | Avoid duplicate charges after restart, timeout or lease loss. Pause to reconcile uncertain results. Preserve existing single-call budgets |
+| P2 | Time queue, persistence, gateway, verification and SSE separately and address bottlenecks | Compare at least three rounds with identical tasks, call counts, full sync and acceptance rules. Then target single-candidate P50 below 10 ms |
 
-**交付路径**由 CTOLoopRust 领取任务并准备隔离工作树，Runner 做诊断或评审，宿主执行修改和独立验证，按仓库规则交付 PR。多文件补丁先在宿主检查基点、路径、冲突、测试和回退。Runner 的任务 DAG 用于一次执行内的依赖，无需再建项目级 Backlog。
+**Delivery.** CTOLoopRust claims work and prepares an isolated worktree. Runner diagnoses or reviews. The host edits, verifies independently and delivers a PR under repository rules. For multi-file patches, check the base, paths, conflicts, tests and rollback on the host first. Runner's DAG represents dependencies within a run. Keep the existing project backlog.
 
-**学习路径**从 CTOLoopRust 的 `learning-queue` 和 `learning-event` 开始。NOX 经 MemShare 交接，调用 CLAW、KG、KEE 形成候选，再由 PERFITRSI 负责实验与审批。当前 `ctoloop-repair/v1` 只允许受限调整 `max_iterations` 或 `replan_after_stalls`。提示词、角色、技能演进需要单独的策略契约和回归集。确认晋级后才能发布共享经验，回滚只保留草稿。
+**Learning.** Start with CTOLoopRust's `learning-queue` and `learning-event`. NOX uses MemShare for handoff and CLAW, KG and KEE to generate candidates. PERFITRSI handles experiments and approvals. The current `ctoloop-repair/v1` permits only bounded changes to `max_iterations` or `replan_after_stalls`. Evolving prompts, roles or skills requires a separate policy contract and regression set. Publish shared experience only after confirmed promotion. Rollbacks retain drafts only.
 
-## 本轮可用的两个工具
+## Two available tools
 
-### 1. 从一次调用导出脱敏回执
+### 1. Export a redacted receipt for one call
 
 ```sh
 target/debug/llm-runner --config "$RUNNER_CONFIG" evidence < original-request.json
-# WAL 部署在 evidence 前追加 --store wal
+# For WAL deployments insert --store wal before evidence
 ```
 
-输入为原始 `llm-runner/v1` 请求。只读核对作用域、请求与部署绑定、完成状态、结构化输出摘要和已启用的 schema 校验。缺失、未完成、请求变化或摘要不符时失败。无须访问模型。请在宿主内部处理原始请求，避免将提示词写入共享存储。
+Supply the original `llm-runner/v1` request. The read-only check verifies scope, request and deployment binding, completion, structured output digest and any enabled schema checks. Missing or incomplete records, changed requests and digest mismatches fail. No model access is needed. Process requests within the host to keep prompts out of shared storage.
 
-输出 `llm-runner.execution/v1` 包含 `receipt_key`、`binding`、`receipt_sha256`、`output_sha256`、`usage_tokens` 和 `schema_checked`。用宿主的 `runner_binding` 关联执行，另核对范围与请求 ID。CTOLoopRust 的 `output_sha256` 覆盖命令响应文本，Runner 的同名字段仅覆盖结构化输出，两者不可直接比较。缺失用量保留 null。摘要用于一致性核对，不能代替独立签名、费用凭证或验收。
+The `llm-runner.execution/v1` result includes `receipt_key`, `binding`, `receipt_sha256`, `output_sha256`, `usage_tokens` and `schema_checked`. Join on the host's `runner_binding` and verify scope and request ID separately. CTOLoopRust hashes command response text for `output_sha256`. Runner hashes only structured output, so the fields cannot be compared directly. Leave missing usage null. Digests check consistency. Independent signatures, billing evidence and acceptance are still required.
 
-### 2. 防止配对评测漏掉困难任务
+### 2. Keep hard cases in paired evaluations
 
-独立评估方在运行两组策略**之前**保存清单原始字节及其 SHA-256。每个 `input_sha256` 应覆盖固定任务内容、代码版本、验证器、模型和预算。实验字段包括 epoch、snapshot、kind、baseline、candidate。样本与提交格式见 [可运行示例](tests/engineering.py)。
+The independent evaluator saves the raw manifest bytes and SHA-256 **before** running either strategy. Each `input_sha256` should cover the fixed task, code version, verifier, model and budget. Experiment fields are epoch, snapshot, kind, baseline and candidate. See the [runnable example](tests/engineering.py) for sample and submission formats.
 
 ```json
 {
   "schema": "llm-runner.repair-cohort/v1",
   "tenant": "example", "project": "repair", "repository": "example/repair",
   "experiment": {"epoch":"trial","snapshot":"s1","kind":"replay","baseline":"old","candidate":"new"},
-  "cases": [{"case_id":"issue-1","input_sha256":"<替换为小写 64 位摘要>"}]
+  "cases": [{"case_id":"issue-1","input_sha256":"<replace with a 64-character lowercase digest>"}]
 }
 ```
 
-评估方提供 `batch.json`，包含事先保存的 `manifest_sha256`、同一份 `experiment` 和 `rows`。每行含 case_id、input_sha256、arm 和 result。每题必须恰有 baseline 与 candidate 各一条。result 沿用 NOX 的九个必填字段，详见 [Rust 类型](src/bin/runner-pairs.rs)。原始日志和提示词不得放进 ID 或结果。
+The evaluator supplies `batch.json` with the saved `manifest_sha256`, the same `experiment` and `rows`. Each row contains case_id, input_sha256, arm and result. Each case must have exactly one baseline and one candidate row. See the [Rust types](src/bin/runner-pairs.rs) for NOX's nine required result fields. Keep raw logs and prompts out of IDs and results.
 
 ```sh
 target/debug/runner-pairs --manifest cohort.json --expect-sha256 "$FROZEN_SHA256" \
@@ -66,15 +66,15 @@ target/debug/runner-pairs --manifest cohort.json --expect-sha256 "$FROZEN_SHA256
   --nox-config "$NOX_CONFIG" < batch.json > unsigned-panel.json 2> audit.log
 ```
 
-只允许部署方指定程序和配置。命令仅运行 `prepare`，不继承环境凭据。成功时 stdout 原样返回未签名的 `nox.paired/v1`，stderr 记录清单和面板的字节摘要。消费方应先检查退出码。仅支持 replay、shadow，灰度 observed 由实际宿主采集。每份输入上限 16 MiB。
+Only the deployer may specify binaries and configuration. The command runs only `prepare` without inheriting environment credentials. On success stdout returns the unchanged unsigned `nox.paired/v1` and stderr records byte digests for the manifest and panel. Check the exit code first. Only replay and shadow are supported. The real host collects observed canary results. Each input is limited to 16 MiB.
 
-Runner 是可选的前置检查。固定版本的 NOX stage 另行强制核对预存清单、独立 CI 签名、宿主回执、账单和来源唯一性。生产仍需独立管理密钥和只读清单目录，限制 CTOLoop 直接提交权限。切勿从事后结果重新生成预期清单。已知失败保留在分母中，无法确认的结果阻止整批送审。每个成功任务成本等于该组总实际费用除以成功数，零成功时标为不可用。
+Runner provides an optional precheck. The pinned NOX stage independently enforces the saved manifest, independent CI signatures, host receipts, bills and unique provenance. Production requires separate key management, a read-only manifest directory and limits on direct CTOLoop submissions. Never regenerate the expected manifest from results. Keep known failures in the denominator. Uncertain outcomes block review of the entire batch. Divide each arm's actual total cost by its successes and mark the cost unavailable when none succeed.
 
-## 验证和复现
+## Verification and reproduction
 
-优先使用[固定八仓版本及部署检查](bench/engineering.md)，不要混用分叉工作树和旧程序。KEE 两个真实代码版本的五项回放从 4/5 提升到 5/5，无退步。这是一处缺陷的回归验证，不能等同于五项真实模型修复。160 对合成观测仅验证流程。
+Start with the [eight pinned revisions and deployment checks](bench/engineering.md). Avoid mixing divergent worktrees and old binaries. Five replay checks on two real KEE revisions improved from 4/5 to 5/5 without regressions. This verifies one defect fix. It cannot establish five real model repairs. The 160 synthetic pairs test only the workflow.
 
-同级项目按 NOX 的工程集成说明准备依赖和本地二进制。使用 Node 22、Python 3.11+、支持 Ed25519 的 OpenSSL、Rust 1.89+ 和已缓存 postgres:16-alpine 的 Docker。宿主冒烟测试另需 CTOLoopRust 的 debug 程序。
+Follow the NOX engineering integration guide to prepare sibling dependencies and binaries. Use Node 22, Python 3.11+, OpenSSL with Ed25519, Rust 1.89+ and Docker with postgres:16-alpine cached. Host smoke tests also require the CTOLoopRust debug binary.
 
 ```sh
 cargo build --locked --bins
@@ -84,7 +84,7 @@ python3 tests/hosts.py
 python3 tests/engineering.py
 ```
 
-本机 PERFITRSI 默认构建为 0.15.0，CTOLoopRust 的版本检查固定为 0.13.0。以下命令在 Runner 的 target 内隔离构建宿主指定版本，保留已安装程序和宿主检查。启用 0.15.0 前需单独验证其运行契约、数据库迁移和回滚。
+The local PERFITRSI build defaults to 0.15.0. CTOLoopRust pins 0.13.0. These commands build the pinned version separately inside Runner's target directory, preserving installed binaries and host checks. Verify the runtime contract, database migration and rollback separately before enabling 0.15.0.
 
 ```sh
 set -eo pipefail
@@ -94,6 +94,6 @@ git -C ../PERFITRSI archive cf5418f89fa2d00e7e61a6c323d5ffcb954cdf2f | tar -xf -
 python3 tests/engineering.py --system --rsi-bin "$pin/target/release/rsi"
 ```
 
-本地验证覆盖两条独立路径。模拟网关验证 NOX 建议和 CTOLoopRust 评审、重复请求与脱敏回执。八仓测试复用 NOX 合成失败场景，在测试进程中插入 Runner 清单检查，逐项比较 NOX 原生输出，保留原来的签名、审批、灰度、晋级、撤权、回滚及 PostgreSQL 恢复检查。两次场景各含 replay、shadow 各 40 对，共 160 对合成观测。未调用商业模型、真实 GitHub 或生产审批。
+Local verification covers two paths. A mock gateway tests NOX advice, CTOLoopRust review, duplicate requests and redacted receipts. The eight-repository test reuses NOX synthetic failures, inserts Runner manifest checks in the test process and compares native NOX output item by item. It preserves checks for signatures, approvals, canaries, promotion, revocation, rollback and PostgreSQL recovery. Each of two scenarios includes 40 replay and 40 shadow pairs, totaling 160 synthetic pairs. No commercial model, real GitHub service or production approval was used.
 
-[已有模拟网关数据](bench/commander-recheck.jsonl)中，完整同步下单任务单候选 P50 为 29.48 ms，四候选为 41.82 ms，八任务并发四候选为 48.93 任务/秒、P95 为 228.77 ms。它们仅是执行层对照，尚无真实跨项目修复成功率、成本降幅或端到端加速结论。
+[Mock gateway results](bench/commander-recheck.jsonl) under full sync show P50 of 29.48 ms for one candidate and 41.82 ms for four on a single task. Eight concurrent four-candidate tasks achieved 48.93 tasks/s with P95 of 228.77 ms. These execution benchmarks leave real cross-project repair success, cost reductions and end-to-end speedups unmeasured.

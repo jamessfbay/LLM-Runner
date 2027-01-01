@@ -5,9 +5,9 @@ headless teams. All three share persistent receipts and a bounded set of
 backend slots. A single request uses a deployment-owned read-only backend.
 Teams can also use disposable, isolated Docker workspaces.
 
-[Alma、Orca 与 LLM-Runner 的功能和性能对比](bench/comparison.zh-CN.md) · [Team benchmarks](bench/team-speed.md)
+[Alma, Orca and LLM-Runner feature and performance comparison](bench/comparison.zh-CN.md) · [Team benchmarks](bench/team-speed.md)
 
-[Engineering releases](bench/engineering.md) · [八项目集成与优化路线](ECOSYSTEM.zh-CN.md)
+[Engineering releases](bench/engineering.md) · [Integration and optimization across eight projects](ECOSYSTEM.zh-CN.md)
 
 [Minimal intervention learning](bench/intervention.md): opt-in failed-round
 checkpoints, operator hints, blinded retry controls and offline re-verification.
